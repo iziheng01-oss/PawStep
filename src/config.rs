@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use crate::rig::CoatKind;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorMode {
     /// Swap arrow/hand to a tiny precision dot (default: clean cooperation with cat).
@@ -32,6 +34,7 @@ impl CursorMode {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub scale: f32,
+    pub coat: CoatKind,
     pub cursor_mode: CursorMode,
     pub click_ripple: bool,
     pub sound_enabled: bool,
@@ -42,6 +45,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            coat: CoatKind::Black,
             cursor_mode: CursorMode::ReplaceDot,
             click_ripple: true,
             sound_enabled: true,
@@ -88,6 +92,7 @@ impl AppConfig {
                             cfg.scale = s.clamp(0.5, 2.5);
                         }
                     }
+                    "coat" => cfg.coat = CoatKind::from_id(v),
                     "cursor_mode" => cfg.cursor_mode = CursorMode::from_id(v),
                     "click_ripple" => cfg.click_ripple = parse_bool(v, true),
                     "sound_enabled" => cfg.sound_enabled = parse_bool(v, true),
@@ -107,8 +112,9 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "# Cat Cursor v0.2 configuration\nscale={:.2}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
+            "# Cat Cursor v0.4 configuration\nscale={:.2}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
             self.scale,
+            self.coat.id(),
             self.cursor_mode.id(),
             self.click_ripple,
             self.sound_enabled,

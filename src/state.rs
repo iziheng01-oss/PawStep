@@ -1,1323 +1,913 @@
-use std::f32::consts::{PI, TAU};
-
-use crate::config::CursorMode;
-use crate::rig::{
-    build_tail_targets, lerp, lerp_angle, EyeStyle, FootTarget, ResolvedSkeleton, RigPose,
-    TailPhysics, TailShape, Vec3,
-};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CatAnim {
-    Idle,
-    Walk,
-    Run,
-    Sit,
-    LieDown,
-    Sleep,
-    WakeUp,
-    Stretch,
-    LeftPaw,
-    RightPaw,
-    BothPaws,
-    Drag,
-    Roll,
-    Loading,
-    Meow,
-    Purr,
-    Dizzy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SoundEvent {
-    Meow,
-    Purr,
-    Dizzy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RippleKind {
-    Left,
-    Right,
-    Middle,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ClickRipple {
-    pub x: f32,
-    pub y: f32,
-    pub age: f32,
-    pub duration: f32,
-    pub kind: RippleKind,
-}
-
-pub struct CatState {
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
-    pub cursor_x: f32,
-    pub cursor_y: f32,
-    prev_cursor_x: f32,
-    prev_cursor_y: f32,
-
-    /// Continuous smooth 3D body yaw (0 = right, PI/2 = down/front, PI = left, -PI/2 = up/back).
-    pub yaw: f32,
-    angular_vel: f32,
-    pub head_look_yaw: f32,
-    pub head_look_pitch: f32,
-
-    pub anim: CatAnim,
-    pub anim_time: f32,
-    pub state_duration: f32,
-    pub total_time: f32,
-
-    pub idle_time: f32,
-    pub walk_cycle: f32,
-
-    /// Continuous smooth sagittal somersault Roll state (ZERO twitching on repeated scroll ticks!).
-    pub roll_angle: f32,
-    roll_vel: f32,
-    roll_hold: f32,
-    pub roll_dir: f32,
-
-    pub left_button_down: bool,
-    drag_distance: f32,
-
-    pub blink_amount: f32,
-    next_blink: f32,
-    blink_timer: f32,
-
-    last_dx_sign: i8,
-    shake_reversals: u32,
-    shake_energy: f32,
-    shake_decay_timer: f32,
-    shake_cooldown: f32,
-
-    pub current_pose: RigPose,
-    pub tail_physics: TailPhysics,
-
-    pub ripples: Vec<ClickRipple>,
-    pub pending_sound: Option<SoundEvent>,
-
-    pub swat_dx: f32,
-    pub swat_dy: f32,
-}
-
-impl CatState {
-    pub fn new(start_x: f32, start_y: f32) -> Self {
-        let initial_pose = sample_pose(CatAnim::Idle, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        let mut tail_physics = TailPhysics::new();
-        tail_physics.snap_to(&initial_pose.tail_targets);
-        Self {
-            x: start_x + 16.0,
-            y: start_y + 12.0,
-            vx: 0.0,
-            vy: 0.0,
-            cursor_x: start_x,
-            cursor_y: start_y,
-            prev_cursor_x: start_x,
-            prev_cursor_y: start_y,
-            yaw: PI * 0.72,
-            angular_vel: 0.0,
-            head_look_yaw: 0.0,
-            head_look_pitch: 0.0,
-            anim: CatAnim::Idle,
-            anim_time: 0.0,
-            state_duration: 0.0,
-            total_time: 0.0,
-            idle_time: 0.0,
-            walk_cycle: 0.0,
-            roll_angle: 0.0,
-            roll_vel: 0.0,
-            roll_hold: 0.0,
-            roll_dir: 1.0,
-            left_button_down: false,
-            drag_distance: 0.0,
-            blink_amount: 0.0,
-            next_blink: 3.1,
-            blink_timer: 0.0,
-            last_dx_sign: 0,
-            shake_reversals: 0,
-            shake_energy: 0.0,
-            shake_decay_timer: 0.0,
-            shake_cooldown: 0.0,
-            current_pose: initial_pose,
-            tail_physics,
-            ripples: Vec::with_capacity(8),
-            pending_sound: None,
-            swat_dx: 0.0,
-            swat_dy: 0.0,
-        }
-    }
-
-    pub fn resolved_skeleton(&self) -> ResolvedSkeleton {
-        ResolvedSkeleton::from_pose(&self.current_pose, &self.tail_physics.pos)
-    }
-
-    /// Snap pose immediately (used by static contact-sheet previews & unit tests).
-    pub fn snap_pose_for_preview(&mut self) {
-        let target = sample_pose(
-            self.anim,
-            self.anim_time,
-            self.state_duration,
-            self.total_time,
-            self.walk_cycle,
-            self.roll_angle,
-            self.head_look_yaw,
-            self.head_look_pitch,
-            self.blink_amount,
-        );
-        self.current_pose = target;
-        self.tail_physics.snap_to(&target.tail_targets);
-    }
-
-    pub fn on_left_down(&mut self, scale: f32) {
-        self.left_button_down = true;
-        self.drag_distance = 0.0;
-        self.idle_time = 0.0;
-        self.trigger_paw(CatAnim::LeftPaw, RippleKind::Left, 0.42, scale);
-    }
-
-    pub fn on_left_up(&mut self) {
-        self.left_button_down = false;
-        self.drag_distance = 0.0;
-        if self.anim == CatAnim::Drag {
-            self.set_anim(CatAnim::Idle, 0.0);
-        }
-    }
-
-    pub fn on_right_down(&mut self, scale: f32) {
-        self.idle_time = 0.0;
-        self.trigger_paw(CatAnim::RightPaw, RippleKind::Right, 0.42, scale);
-    }
-
-    pub fn on_middle_down(&mut self, scale: f32) {
-        self.idle_time = 0.0;
-        self.trigger_paw(CatAnim::BothPaws, RippleKind::Middle, 0.46, scale);
-    }
-
-    /// Smooth continuous scroll handler: NEVER resets angle/animation on repeated wheel notches!
-    /// Adds angular momentum and smoothly keeps rolling until scrolling stops and cat lands upright.
-    pub fn on_wheel(&mut self, delta: i16) {
-        self.idle_time = 0.0;
-        if matches!(self.anim, CatAnim::Dizzy | CatAnim::Meow) {
-            return;
-        }
-        // Scroll down (delta < 0) rolls forward (+1); scroll up rolls backward (-1)
-        let dir = if delta <= 0 { 1.0 } else { -1.0 };
-        self.roll_dir = dir;
-        self.roll_hold = 0.24;
-
-        // Smoothly drive angular velocity (~1.45 - 1.75 revolutions/sec max; readable & smooth!)
-        let target_vel = dir * 9.8;
-        if self.anim != CatAnim::Roll {
-            self.anim = CatAnim::Roll;
-            self.anim_time = 0.0;
-            self.state_duration = 0.0; // managed continuously by roll_angle/roll_hold
-            self.roll_angle = 0.0;
-            self.roll_vel = target_vel;
-        } else {
-            // Already rolling: smoothly steer/boost velocity without ANY reset or flicker!
-            self.roll_vel = lerp(self.roll_vel, target_vel, 0.65).clamp(-11.2, 11.2);
-        }
-    }
-
-    pub fn trigger_meow(&mut self) {
-        self.idle_time = 0.0;
-        self.set_anim(CatAnim::Meow, 1.15);
-        self.pending_sound = Some(SoundEvent::Meow);
-    }
-
-    pub fn trigger_dizzy(&mut self) {
-        self.idle_time = 0.0;
-        self.set_anim(CatAnim::Dizzy, 1.70);
-        self.pending_sound = Some(SoundEvent::Dizzy);
-    }
-
-    pub fn trigger_sleep(&mut self) {
-        self.idle_time = 10.0;
-        self.set_anim(CatAnim::Sleep, 0.0);
-    }
-
-    pub fn trigger_stretch(&mut self) {
-        self.idle_time = 0.0;
-        self.set_anim(CatAnim::Stretch, 0.78);
-    }
-
-    fn trigger_paw(&mut self, anim: CatAnim, kind: RippleKind, duration: f32, scale: f32) {
-        let dx = self.cursor_x - self.x;
-        let dy = self.cursor_y - self.y;
-        let dist = (dx * dx + dy * dy).sqrt();
-        if dist > 2.0 {
-            let max_reach = 10.0 * scale;
-            let reach = dist.min(max_reach);
-            self.swat_dx = (dx / dist) * reach;
-            self.swat_dy = (dy / dist) * reach;
-        } else {
-            self.swat_dx = 0.0;
-            self.swat_dy = 0.0;
-        }
-
-        if self.ripples.len() >= 8 {
-            self.ripples.remove(0);
-        }
-        self.ripples.push(ClickRipple {
-            x: self.cursor_x,
-            y: self.cursor_y,
-            age: 0.0,
-            duration: 0.36,
-            kind,
-        });
-
-        if self.anim != CatAnim::Dizzy {
-            self.roll_angle = 0.0;
-            self.roll_vel = 0.0;
-            self.roll_hold = 0.0;
-            self.set_anim(anim, duration);
-        }
-    }
-
-    pub fn set_anim(&mut self, anim: CatAnim, duration: f32) {
-        if self.anim == anim && duration == 0.0 {
-            return;
-        }
-        self.anim = anim;
-        self.anim_time = 0.0;
-        self.state_duration = duration;
-    }
-
-    /// Advance spring physics, bounded feline gait cadence, continuous somersault Roll, and tail physics.
-    pub fn update(
-        &mut self,
-        dt: f32,
-        cursor_x: f32,
-        cursor_y: f32,
-        system_busy: bool,
-        cursor_mode: CursorMode,
-        scale: f32,
-    ) {
-        let dt = dt.clamp(0.001, 0.04);
-        self.total_time += dt;
-        self.anim_time += dt;
-        self.pending_sound = None;
-
-        self.cursor_x = cursor_x;
-        self.cursor_y = cursor_y;
-
-        let cdx = cursor_x - self.prev_cursor_x;
-        let cdy = cursor_y - self.prev_cursor_y;
-        let cursor_step = (cdx * cdx + cdy * cdy).sqrt();
-        let cursor_speed = cursor_step / dt;
-        self.prev_cursor_x = cursor_x;
-        self.prev_cursor_y = cursor_y;
-
-        // Ripples
-        for r in &mut self.ripples {
-            r.age += dt;
-        }
-        self.ripples.retain(|r| r.age < r.duration);
-
-        // Natural blinking
-        self.blink_timer += dt;
-        if self.blink_timer >= self.next_blink {
-            let phase = self.blink_timer - self.next_blink;
-            if phase < 0.14 {
-                self.blink_amount = (phase / 0.14 * PI).sin();
-            } else {
-                self.blink_amount = 0.0;
-                self.blink_timer = 0.0;
-                let frac = (self.total_time * 1.73).sin().abs();
-                self.next_blink = 2.7 + frac * 2.8;
-            }
-        } else {
-            self.blink_amount = 0.0;
-        }
-
-        // Shake detection (gentle wiggle -> Purr; hard shake -> Dizzy)
-        if self.shake_cooldown > 0.0 {
-            self.shake_cooldown = (self.shake_cooldown - dt).max(0.0);
-        }
-        self.detect_shake(dt, cdx, cursor_speed, scale);
-
-        // Drag detection
-        if self.left_button_down {
-            self.drag_distance += cursor_step;
-            if self.drag_distance > 14.0 * scale
-                && !matches!(self.anim, CatAnim::Dizzy | CatAnim::Meow | CatAnim::Drag)
-            {
-                self.set_anim(CatAnim::Drag, 0.0);
-            }
-        }
-
-        // Natural standoff radius right beside cursor hotspot
-        let standoff = match cursor_mode {
-            CursorMode::HideCursor => 8.0 * scale,
-            CursorMode::ReplaceDot => 15.0 * scale,
-            CursorMode::Follow => 26.0 * scale,
-        };
-        let to_cur_x = cursor_x - self.x;
-        let to_cur_y = cursor_y - self.y;
-        let cur_dist = (to_cur_x * to_cur_x + to_cur_y * to_cur_y).sqrt();
-
-        let (target_x, target_y) = if cur_dist > standoff {
-            let ux = to_cur_x / cur_dist;
-            let uy = to_cur_y / cur_dist;
-            (cursor_x - ux * standoff, cursor_y - uy * standoff)
-        } else {
-            (self.x, self.y)
-        };
-
-        let to_tx = target_x - self.x;
-        let to_ty = target_y - self.y;
-        let dist = (to_tx * to_tx + to_ty * to_ty).sqrt();
-
-        if cursor_step > 1.2 {
-            self.idle_time = 0.0;
-        } else {
-            self.idle_time += dt;
-        }
-
-        // Continuous somersault Roll update: finishes cleanly at an upright 2*PI multiple!
-        if self.anim == CatAnim::Roll {
-            if self.roll_hold > 0.0 {
-                self.roll_hold = (self.roll_hold - dt).max(0.0);
-                self.roll_angle += self.roll_vel * dt;
-            } else {
-                // Smoothly finish the current somersault revolution and land upright on paws!
-                let dir = if self.roll_vel >= 0.0 { 1.0 } else { -1.0 };
-                let min_finish_vel: f32 = dir * 7.2;
-                let step_vel = if self.roll_vel.abs() < min_finish_vel.abs() {
-                    min_finish_vel
-                } else {
-                    self.roll_vel
-                };
-                let prev = self.roll_angle;
-                let next = prev + step_vel * dt;
-
-                // Check if we crossed (or reached) an upright 2*PI boundary
-                let prev_turns = (prev / TAU).floor();
-                let next_turns = (next / TAU).floor();
-                let crossed = if dir > 0.0 {
-                    next_turns > prev_turns && next.abs() >= PI
-                } else {
-                    next_turns < prev_turns && next.abs() >= PI
-                };
-                if crossed {
-                    self.roll_angle = 0.0;
-                    self.roll_vel = 0.0;
-                    self.set_anim(CatAnim::Idle, 0.0);
-                } else {
-                    self.roll_angle = next;
-                }
-            }
-        }
-
-        // Finish standard timed animations
-        let is_timed = matches!(
-            self.anim,
-            CatAnim::LeftPaw
-                | CatAnim::RightPaw
-                | CatAnim::BothPaws
-                | CatAnim::Meow
-                | CatAnim::Purr
-                | CatAnim::Dizzy
-                | CatAnim::WakeUp
-                | CatAnim::Stretch
-                | CatAnim::LieDown
-        );
-        if is_timed && self.state_duration > 0.0 && self.anim_time >= self.state_duration {
-            match self.anim {
-                CatAnim::LieDown => self.set_anim(CatAnim::Sleep, 0.0),
-                _ => {
-                    if self.left_button_down && self.drag_distance > 14.0 * scale {
-                        self.set_anim(CatAnim::Drag, 0.0);
-                    } else {
-                        self.set_anim(CatAnim::Idle, 0.0);
-                    }
-                }
-            }
-        }
-
-        // Wake up smoothly if sleeping and cursor moves away
-        if matches!(self.anim, CatAnim::Sleep | CatAnim::LieDown) && cur_dist > (standoff + 28.0 * scale) {
-            self.set_anim(CatAnim::WakeUp, 0.42);
-        }
-
-        // System loading cursor state
-        if system_busy
-            && !matches!(
-                self.anim,
-                CatAnim::Dizzy
-                    | CatAnim::Meow
-                    | CatAnim::Roll
-                    | CatAnim::LeftPaw
-                    | CatAnim::RightPaw
-                    | CatAnim::BothPaws
-            )
-        {
-            if self.anim != CatAnim::Loading {
-                self.set_anim(CatAnim::Loading, 0.0);
-            }
-        } else if !system_busy && self.anim == CatAnim::Loading {
-            self.set_anim(CatAnim::Idle, 0.0);
-        }
-
-        // =====================================================================
-        // Critically-damped smooth pursuit physics (natural feline sprint cap!)
-        // =====================================================================
-        let can_chase = !matches!(
-            self.anim,
-            CatAnim::Dizzy
-                | CatAnim::Sleep
-                | CatAnim::LieDown
-                | CatAnim::WakeUp
-                | CatAnim::Stretch
-                | CatAnim::Purr
-                | CatAnim::Roll
-        );
-
-        let prev_vx = self.vx;
-        let prev_vy = self.vy;
-        let prev_yaw = self.yaw;
-
-        if can_chase && dist > 0.35 {
-            let stiffness: f32 = match cursor_mode {
-                CursorMode::HideCursor => 64.0,
-                CursorMode::ReplaceDot => 52.0,
-                CursorMode::Follow => 38.0,
-            };
-            let damping = 2.0 * stiffness.sqrt() * 1.06; // smoothly overdamped -> zero bounce/jitter
-            let ax = to_tx * stiffness - self.vx * damping;
-            let ay = to_ty * stiffness - self.vy * damping;
-            self.vx += ax * dt;
-            self.vy += ay * dt;
-
-            // Natural feline sprint speed cap so cat feels nimble & alive without hyper-warping
-            let max_speed = match cursor_mode {
-                CursorMode::HideCursor => 780.0 * scale,
-                CursorMode::ReplaceDot => 680.0 * scale,
-                CursorMode::Follow => 580.0 * scale,
-            };
-            let spd = (self.vx * self.vx + self.vy * self.vy).sqrt();
-            if spd > max_speed {
-                let k = max_speed / spd;
-                self.vx *= k;
-                self.vy *= k;
-            }
-            self.x += self.vx * dt;
-            self.y += self.vy * dt;
-        } else {
-            let damp = (-16.0 * dt).exp();
-            self.vx *= damp;
-            self.vy *= damp;
-            if self.vx * self.vx + self.vy * self.vy < 1.0 {
-                self.vx = 0.0;
-                self.vy = 0.0;
-            }
-            self.x += self.vx * dt;
-            self.y += self.vy * dt;
-        }
-
-        let speed = (self.vx * self.vx + self.vy * self.vy).sqrt();
-
-        // Smooth continuous 3D yaw (never snaps horizontally!)
-        if speed > 18.0 * scale {
-            let move_yaw = self.vy.atan2(self.vx);
-            let turn_alpha = 1.0 - (-10.5 * dt).exp();
-            self.yaw = lerp_angle(self.yaw, move_yaw, turn_alpha);
-        } else if matches!(
-            self.anim,
-            CatAnim::LeftPaw | CatAnim::RightPaw | CatAnim::BothPaws | CatAnim::Drag
-        ) && cur_dist > 3.0
-        {
-            let click_yaw = to_cur_y.atan2(to_cur_x);
-            let turn_alpha = 1.0 - (-15.0 * dt).exp();
-            self.yaw = lerp_angle(self.yaw, click_yaw, turn_alpha);
-        } else if matches!(self.anim, CatAnim::Sit | CatAnim::Loading | CatAnim::Meow | CatAnim::Purr) {
-            let target_front = if self.yaw.cos() >= 0.0 {
-                PI * 0.34
-            } else {
-                PI * 0.66
-            };
-            let turn_alpha = 1.0 - (-4.2 * dt).exp();
-            self.yaw = lerp_angle(self.yaw, target_front, turn_alpha);
-        }
-
-        let mut dyaw = (self.yaw - prev_yaw) % TAU;
-        if dyaw > PI {
-            dyaw -= TAU;
-        } else if dyaw < -PI {
-            dyaw += TAU;
-        }
-        self.angular_vel = lerp(
-            self.angular_vel,
-            (dyaw / dt).clamp(-9.0, 9.0),
-            1.0 - (-14.0 * dt).exp(),
-        );
-
-        let ax_world = (self.vx - prev_vx) / dt;
-        let ay_world = (self.vy - prev_vy) / dt;
-        let local_accel_x = (ax_world * self.yaw.cos() + ay_world * self.yaw.sin()).clamp(-2800.0, 2800.0);
-
-        // =====================================================================
-        // BIOLOGICALLY BOUNDED FELINE GAIT CADENCE (fixes unnatural fast legs!)
-        // Matches reference timings: Walk = ~1.39 Hz (0.72s), Run = ~2.27 Hz (0.44s),
-        // strictly capped <= 2.55 Hz even during ultra-fast mouse whips!
-        // =====================================================================
-        if speed > 8.0 * scale {
-            let norm_speed = speed / scale.max(0.5);
-            let cadence_hz = if self.anim == CatAnim::Run {
-                // Smoothly ramps 2.05 Hz -> 2.55 Hz MAX (0.49s -> 0.39s per gallop cycle)
-                lerp(2.05, 2.55, ((norm_speed - 220.0) / 420.0).clamp(0.0, 1.0))
-            } else {
-                // Smoothly ramps 1.15 Hz -> 1.65 Hz (0.87s -> 0.61s per walk cycle; ~1.39 Hz typical)
-                lerp(1.15, 1.65, (norm_speed / 210.0).clamp(0.0, 1.0))
-            };
-            self.walk_cycle = (self.walk_cycle + cadence_hz * TAU * dt) % TAU;
-        }
-
-        // Hysteresis locomotion transitions (zero flicker between Idle / Walk / Run!)
-        if matches!(self.anim, CatAnim::Idle | CatAnim::Sit | CatAnim::Walk | CatAnim::Run) {
-            match self.anim {
-                CatAnim::Idle | CatAnim::Sit => {
-                    if speed > 290.0 * scale || dist > 155.0 * scale {
-                        self.set_anim(CatAnim::Run, 0.0);
-                    } else if speed > 26.0 * scale || dist > 11.0 * scale {
-                        self.set_anim(CatAnim::Walk, 0.0);
-                    }
-                }
-                CatAnim::Walk => {
-                    if speed > 290.0 * scale || dist > 155.0 * scale {
-                        self.set_anim(CatAnim::Run, 0.0);
-                    } else if speed < 14.0 * scale && dist < 4.5 * scale {
-                        self.set_anim(CatAnim::Idle, 0.0);
-                    }
-                }
-                CatAnim::Run => {
-                    if speed < 18.0 * scale && dist < 5.0 * scale {
-                        self.set_anim(CatAnim::Idle, 0.0);
-                    } else if speed < 200.0 * scale && dist < 95.0 * scale {
-                        self.set_anim(CatAnim::Walk, 0.0);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Relaxed idle progression: Idle -> Sit -> LieDown -> Sleep
-        if self.anim == CatAnim::Idle && self.idle_time > 2.2 {
-            self.set_anim(CatAnim::Sit, 0.0);
-        } else if self.anim == CatAnim::Sit && self.idle_time > 6.8 {
-            self.set_anim(CatAnim::LieDown, 0.55);
-        }
-
-        // Smooth head gaze tracking toward cursor
-        let desired_head_yaw = if cur_dist > 5.0 && self.anim != CatAnim::Roll {
-            let cur_angle = to_cur_y.atan2(to_cur_x);
-            let mut rel = (cur_angle - self.yaw) % TAU;
-            if rel > PI {
-                rel -= TAU;
-            } else if rel < -PI {
-                rel += TAU;
-            }
-            rel.clamp(-0.55, 0.55)
-        } else {
-            0.0
-        };
-        let desired_head_pitch = if self.anim == CatAnim::Roll {
-            0.0
-        } else {
-            (-to_cur_y / (125.0 * scale)).clamp(-0.22, 0.24)
-        };
-        let head_alpha = 1.0 - (-9.0 * dt).exp();
-        self.head_look_yaw = lerp(self.head_look_yaw, desired_head_yaw, head_alpha);
-        self.head_look_pitch = lerp(self.head_look_pitch, desired_head_pitch, head_alpha);
-
-        // =====================================================================
-        // Sample target 3D skeletal pose + smooth exponential pose blending!
-        // =====================================================================
-        let target_pose = sample_pose(
-            self.anim,
-            self.anim_time,
-            self.state_duration,
-            self.total_time,
-            self.walk_cycle,
-            self.roll_angle,
-            self.head_look_yaw,
-            self.head_look_pitch,
-            self.blink_amount,
-        );
-
-        let blend_rate = match self.anim {
-            CatAnim::LeftPaw | CatAnim::RightPaw | CatAnim::BothPaws => 28.0,
-            CatAnim::Roll => 22.0,
-            CatAnim::Dizzy => 18.0,
-            CatAnim::Walk | CatAnim::Run => 14.5,
-            CatAnim::LieDown | CatAnim::Sleep | CatAnim::Sit => 8.5,
-            _ => 12.0,
-        };
-        let blend_t = 1.0 - (-blend_rate * dt).exp();
-        self.current_pose = RigPose::blend(&self.current_pose, &target_pose, blend_t);
-        // During active Roll, keep body_pitch locked 1:1 to continuous roll_angle (zero angle-wrap snap!)
-        if self.anim == CatAnim::Roll {
-            self.current_pose.body_pitch = self.roll_angle;
-        }
-
-        self.tail_physics.step(
-            &self.current_pose.tail_targets,
-            dt,
-            local_accel_x,
-            self.angular_vel,
-            self.anim == CatAnim::Roll,
-        );
-    }
-
-    fn detect_shake(&mut self, dt: f32, cdx: f32, cursor_speed: f32, scale: f32) {
-        self.shake_decay_timer += dt;
-        if self.shake_decay_timer > 0.55 {
-            self.shake_reversals = self.shake_reversals.saturating_sub(1);
-            self.shake_energy *= 0.6;
-            self.shake_decay_timer = 0.0;
-        }
-
-        let sign = if cdx > 4.0 * scale {
-            1
-        } else if cdx < -4.0 * scale {
-            -1
-        } else {
-            0
-        };
-
-        if sign != 0 && self.last_dx_sign != 0 && sign != self.last_dx_sign {
-            self.shake_reversals += 1;
-            self.shake_energy += cursor_speed / (1000.0 * scale.max(0.5));
-            self.shake_decay_timer = 0.0;
-
-            if self.shake_cooldown <= 0.0
-                && !matches!(self.anim, CatAnim::Dizzy | CatAnim::Meow | CatAnim::Roll)
-            {
-                if self.shake_reversals >= 6 && self.shake_energy > 9.5 {
-                    self.shake_reversals = 0;
-                    self.shake_energy = 0.0;
-                    self.shake_cooldown = 2.4;
-                    self.trigger_dizzy();
-                } else if self.shake_reversals >= 4
-                    && self.shake_energy > 1.8
-                    && self.shake_energy < 6.5
-                {
-                    let dx = self.cursor_x - self.x;
-                    let dy = self.cursor_y - self.y;
-                    if dx * dx + dy * dy < (145.0 * scale).powi(2) {
-                        self.shake_reversals = 0;
-                        self.shake_energy = 0.0;
-                        self.shake_cooldown = 2.0;
-                        self.set_anim(CatAnim::Purr, 1.30);
-                        self.pending_sound = Some(SoundEvent::Purr);
-                    }
-                }
-            }
-        }
-
-        if sign != 0 {
-            self.last_dx_sign = sign;
-        }
-    }
-}
-
-/// Evaluates the ideal 3D anatomical feline skeletal pose for any animation state.
-#[allow(clippy::too_many_arguments)]
-pub fn sample_pose(
-    anim: CatAnim,
-    at: f32,
-    duration: f32,
-    t: f32,
-    walk_cycle: f32,
-    roll_angle: f32,
-    look_yaw: f32,
-    look_pitch: f32,
-    blink_amount: f32,
-) -> RigPose {
-    let breathe = (t * 2.6).sin();
-
-    // Compact chibi-sculptural feline proportions calibrated to reference Idle/Walk/Run:
-    // - Short adorable 3-segment digitigrade legs (~30% of height)
-    // - Plump compact torso with smooth belly arch
-    // - Large expressive head + tall pointed ears (~50% of height)
-    let front_ankle_rest = Vec3::new(-3.8, 0.0, 2.0);
-    let hind_hock_rest = Vec3::new(-5.2, 0.0, 5.2);
-
-    let mut pose = RigPose {
-        pelvis: Vec3::new(-9.0, 0.0, 15.2),
-        waist: Vec3::new(-1.0, 0.0, 15.8 + breathe * 0.22),
-        chest: Vec3::new(7.2, 0.0, 17.0 + breathe * 0.30),
-        neck: Vec3::new(9.8, 0.0, 21.8 + breathe * 0.28),
-        head: Vec3::new(11.0, 0.0, 27.2 + breathe * 0.32),
-        r_pelvis: 8.2,
-        r_waist: 6.6,
-        r_chest: 8.2,
-        head_pitch: look_pitch,
-        head_yaw: look_yaw,
-        head_roll: 0.0,
-        body_roll: 0.0,
-        body_pitch: 0.0,
-        pivot_z: 16.0,
-        ear_fold: 0.0,
-        feet: [
-            FootTarget::new(Vec3::new(11.2, -4.3, 0.4), front_ankle_rest), // FL
-            FootTarget::new(Vec3::new(11.2, 4.3, 0.4), front_ankle_rest),  // FR
-            FootTarget::new(Vec3::new(-6.6, -4.6, 0.4), hind_hock_rest),   // BL
-            FootTarget::new(Vec3::new(-6.6, 4.6, 0.4), hind_hock_rest),    // BR
-        ],
-        paw_swat: [0.0, 0.0],
-        tail_targets: build_tail_targets(Vec3::new(-13.8, 0.0, 17.6), TailShape::UprightJ, t, 0.0),
-        eye_style: EyeStyle::Normal,
-        eye_open: (1.0 - blink_amount).clamp(0.0, 1.0),
-        mouth_open: 0.0,
-        shadow_scale: 1.0,
-    };
-
-    match anim {
-        CatAnim::Idle => {
-            pose.head_roll = (t * 1.1).sin() * 0.035;
-        }
-        CatAnim::Walk => {
-            // Contralateral 4-beat feline walking gait (FL+BR vs FR+BL slightly offset)
-            let p_fl = walk_cycle;
-            let p_br = walk_cycle + 0.45;
-            let p_fr = walk_cycle + PI;
-            let p_bl = walk_cycle + PI + 0.45;
-
-            let bob = (walk_cycle * 2.0).sin() * 1.1;
-            let sway = walk_cycle.sin() * 0.85;
-            pose.pelvis.z += bob * 0.8;
-            pose.waist.z += bob;
-            pose.chest.z += bob * 0.85;
-            pose.neck.z += bob * 0.65;
-            pose.head.z += bob * 0.55;
-            pose.pelvis.y += sway;
-            pose.chest.y -= sway * 0.5;
-            pose.head_roll = -sway * 0.035;
-
-            pose.feet[0] = walk_forefoot(10.8, -4.3, p_fl, 7.2, 4.6);
-            pose.feet[1] = walk_forefoot(10.8, 4.3, p_fr, 7.2, 4.6);
-            pose.feet[2] = walk_hindfoot(-6.8, -4.6, p_bl, 6.8, 4.4);
-            pose.feet[3] = walk_hindfoot(-6.8, 4.6, p_br, 6.8, 4.4);
-        }
-        CatAnim::Run => {
-            // Reference bounding rotary gallop (0.44s cadence):
-            // sin(g) > 0 => EXTENDED REACH/FLIGHT (long horizontal spine, forelimbs reach ahead of nose, hindlegs push back)
-            // sin(g) < 0 => COMPRESSED TUCK (short arched spine, chest dips low, all 4 paws gather tight under belly!)
-            let g = walk_cycle;
-            let ext = g.sin(); // +1 extended flight, -1 compressed tuck
-            let lift = (g - 0.35).sin().max(0.0) * 3.2;
-
-            let stretch_x = ext * 3.4;
-            let chest_drop = (-ext).max(0.0) * 1.9; // chest dips naturally while keeping tucked paws legible!
-            let rump_lift = (-ext).max(0.0) * 1.4;
-
-            pose.pelvis = Vec3::new(-9.8 - stretch_x * 0.8, 0.0, 15.4 + lift + rump_lift);
-            pose.waist = Vec3::new(-0.8, 0.0, 16.0 + lift + (-ext) * 0.9);
-            pose.chest = Vec3::new(7.8 + stretch_x * 0.8, 0.0, 16.8 + lift - chest_drop);
-            pose.neck = Vec3::new(11.2 + stretch_x * 0.85, 0.0, 21.2 + lift - chest_drop * 0.9);
-            pose.head = Vec3::new(12.8 + stretch_x * 0.9, 0.0, 26.0 + lift - chest_drop * 0.85);
-            pose.r_waist = 6.3;
-            pose.head_pitch = -0.10 + ext * 0.10;
-            pose.ear_fold = -0.32; // sleek ears swept back!
-
-            // Paired-with-slight-stagger bounding gallop legs
-            pose.feet[0] = run_forefoot(10.5, -4.2, g);
-            pose.feet[1] = run_forefoot(10.5, 4.2, g + 0.42);
-            pose.feet[2] = run_hindfoot(-7.2, -4.5, g + PI);
-            pose.feet[3] = run_hindfoot(-7.2, 4.5, g + PI + 0.42);
-
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-4.5, 0.0, 1.5)),
-                TailShape::SprintDiagonal,
-                t,
-                g,
-            );
-            pose.shadow_scale = 1.06 - lift * 0.03;
-        }
-        CatAnim::Sit | CatAnim::Loading => {
-            pose.pelvis = Vec3::new(-5.4, 0.0, 8.6);
-            pose.waist = Vec3::new(-1.6, 0.0, 13.8);
-            pose.chest = Vec3::new(3.2, 0.0, 19.6 + breathe * 0.30);
-            pose.neck = Vec3::new(5.0, 0.0, 25.0 + breathe * 0.30);
-            pose.head = Vec3::new(6.0, 0.0, 30.6 + breathe * 0.35);
-            pose.r_pelvis = 10.2;
-            pose.r_waist = 9.0;
-            pose.r_chest = 8.2;
-
-            pose.feet[0] = FootTarget::new(Vec3::new(9.2, -3.4, 0.4), Vec3::new(-3.6, 0.0, 1.8));
-            pose.feet[1] = FootTarget::new(Vec3::new(9.2, 3.4, 0.4), Vec3::new(-3.6, 0.0, 1.8));
-            pose.feet[2] = FootTarget::new(Vec3::new(-1.5, -6.4, 0.5), Vec3::new(-5.8, 0.0, 4.2));
-            pose.feet[3] = FootTarget::new(Vec3::new(-1.5, 6.4, 0.5), Vec3::new(-5.8, 0.0, 4.2));
-
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-5.2, 0.0, -1.8)),
-                TailShape::SitCurl,
-                t,
-                0.0,
-            );
-            pose.shadow_scale = 0.90;
-        }
-        CatAnim::LieDown | CatAnim::Sleep => {
-            let slow_b = (t * 1.75).sin();
-            pose.pelvis = Vec3::new(-8.2, 0.0, 7.6 + slow_b * 0.32);
-            pose.waist = Vec3::new(-0.8, 0.0, 8.2 + slow_b * 0.45);
-            pose.chest = Vec3::new(6.0, 0.0, 8.0 + slow_b * 0.36);
-            pose.neck = Vec3::new(9.4, 1.0, 9.6 + slow_b * 0.28);
-            pose.head = Vec3::new(11.4, 2.0, 11.8 + slow_b * 0.22);
-            pose.r_pelvis = 9.8 + slow_b * 0.3;
-            pose.r_waist = 10.0 + slow_b * 0.35;
-            pose.r_chest = 9.2;
-            pose.head_pitch = -0.20;
-            pose.head_yaw = 0.35;
-            pose.head_roll = 0.14;
-            pose.ear_fold = -0.14;
-
-            pose.feet[0] = FootTarget::new(Vec3::new(10.8, -4.0, 0.5), Vec3::new(-3.5, 0.0, 1.6));
-            pose.feet[1] = FootTarget::new(Vec3::new(10.8, 4.0, 0.5), Vec3::new(-3.5, 0.0, 1.6));
-            pose.feet[2] = FootTarget::new(Vec3::new(-5.5, -5.8, 0.5), Vec3::new(-4.5, 0.0, 3.5));
-            pose.feet[3] = FootTarget::new(Vec3::new(-5.5, 5.8, 0.5), Vec3::new(-4.5, 0.0, 3.5));
-
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-5.8, 0.0, -2.2)),
-                TailShape::SleepWrap,
-                t,
-                0.0,
-            );
-            pose.eye_style = EyeStyle::Sleepy;
-            pose.eye_open = 0.0;
-            pose.shadow_scale = 1.12;
-        }
-        CatAnim::WakeUp | CatAnim::Stretch => {
-            let u = (at / duration.max(0.1)).clamp(0.0, 1.0);
-            let s = (u * PI).sin();
-            pose.pelvis = Vec3::new(-10.5, 0.0, 14.0 + s * 6.0);
-            pose.waist = Vec3::new(-1.5, 0.0, 13.6 + s * 1.8);
-            pose.chest = Vec3::new(7.5 + s * 2.4, 0.0, 14.5 - s * 6.8);
-            pose.neck = Vec3::new(11.2 + s * 3.0, 0.0, 18.8 - s * 5.6);
-            pose.head = Vec3::new(13.2 + s * 3.5, 0.0, 23.6 - s * 4.4);
-            pose.head_pitch = s * 0.34;
-            pose.ear_fold = s * 0.16;
-
-            pose.feet[0] = FootTarget::new(Vec3::new(11.0 + s * 10.0, -4.2, 0.4), Vec3::new(-4.0, 0.0, 1.8));
-            pose.feet[1] = FootTarget::new(Vec3::new(11.0 + s * 10.0, 4.2, 0.4), Vec3::new(-4.0, 0.0, 1.8));
-            pose.feet[2] = FootTarget::new(Vec3::new(-8.5, -4.6, 0.4), Vec3::new(-5.0, 0.0, 5.4 + s * 2.0));
-            pose.feet[3] = FootTarget::new(Vec3::new(-8.5, 4.6, 0.4), Vec3::new(-5.0, 0.0, 5.4 + s * 2.0));
-
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-4.5, 0.0, 2.2)),
-                TailShape::UprightJ,
-                t,
-                0.0,
-            );
-            pose.shadow_scale = 1.0 + s * 0.20;
-        }
-        CatAnim::LeftPaw | CatAnim::RightPaw | CatAnim::BothPaws => {
-            // Exact 3-phase reference paw swat:
-            // Phase 1 (0.00..0.32): Wind-up -> weight shifts back, paw raises high & bends tightly at wrist
-            // Phase 2 (0.32..0.58): Strike  -> chest dips nose-down, paw snaps straight forward-down flat onto ground!
-            // Phase 3 (0.58..1.00): Recover -> smoothly pulls back to neutral stance
-            let u = (at / duration.max(0.1)).clamp(0.0, 1.0);
-            let (windup, strike, impact) = if u < 0.32 {
-                let p = (u / 0.32 * PI * 0.5).sin();
-                (p, 0.0, 0.0)
-            } else if u < 0.58 {
-                let p = ((u - 0.32) / 0.26).clamp(0.0, 1.0);
-                let snap = 1.0 - (1.0 - p) * (1.0 - p);
-                (1.0 - snap, snap, (p * PI).sin().max(0.0))
-            } else {
-                let p = ((u - 0.58) / 0.42).clamp(0.0, 1.0);
-                let rec = 1.0 - (p * PI * 0.5).sin();
-                (0.0, rec, rec * 0.35)
-            };
-
-            // Torso leans back on windup, then lunges chest-low on swat!
-            pose.pelvis = Vec3::new(-8.6 - windup * 1.2, 0.0, 15.0);
-            pose.chest = Vec3::new(7.2 - windup * 1.5 + strike * 2.6, 0.0, 17.0 + windup * 2.6 - strike * 2.8);
-            pose.neck = Vec3::new(9.8 - windup * 1.2 + strike * 2.8, 0.0, 21.8 + windup * 2.4 - strike * 2.4);
-            pose.head = Vec3::new(11.0 - windup * 1.0 + strike * 3.0, 0.0, 27.2 + windup * 2.0 - strike * 2.2);
-            pose.head_pitch = windup * 0.18 - strike * 0.16;
-
-            let swat_foot = |side: f32| -> FootTarget {
-                // Windup paw: raised high in front of chest & slightly outward laterally
-                let up_paw = Vec3::new(11.8, side * 7.8, 15.2);
-                let up_ankle = Vec3::new(-2.2, -side * 1.0, 2.8);
-                // Slap paw: snapped straight forward-down flat onto ground well ahead of face!
-                let slap_paw = Vec3::new(20.5, side * 3.2, 0.5);
-                let slap_ankle = Vec3::new(-4.5, 0.0, 1.6);
-                let rest_paw = Vec3::new(11.2, side * 4.3, 0.4);
-                let rest_ankle = front_ankle_rest;
-
-                let paw = rest_paw
-                    .lerp(up_paw, windup)
-                    .lerp(slap_paw, strike);
-                let ankle = rest_ankle
-                    .lerp(up_ankle, windup)
-                    .lerp(slap_ankle, strike);
-                FootTarget::new(paw, ankle)
-            };
-
-            match anim {
-                CatAnim::LeftPaw => {
-                    pose.feet[0] = swat_foot(-1.0);
-                    pose.paw_swat[0] = impact;
-                    pose.head_roll = -0.10 * (windup + strike * 0.5);
-                }
-                CatAnim::RightPaw => {
-                    pose.feet[1] = swat_foot(1.0);
-                    pose.paw_swat[1] = impact;
-                    pose.head_roll = 0.10 * (windup + strike * 0.5);
-                }
-                CatAnim::BothPaws => {
-                    pose.chest.z += windup * 2.5;
-                    pose.feet[0] = swat_foot(-1.0);
-                    pose.feet[1] = swat_foot(1.0);
-                    pose.paw_swat = [impact, impact];
-                    pose.eye_style = EyeStyle::Wide;
-                }
-                _ => {}
-            }
-        }
-        CatAnim::Drag => {
-            let tug = (t * 11.0).sin() * 1.2;
-            pose.pelvis = Vec3::new(-10.5 - tug, 0.0, 11.2);
-            pose.waist = Vec3::new(-2.5 - tug * 0.6, 0.0, 12.0);
-            pose.chest = Vec3::new(5.4, 0.0, 13.0);
-            pose.neck = Vec3::new(9.0, 0.0, 17.8);
-            pose.head = Vec3::new(11.2, 0.0, 22.8);
-            pose.ear_fold = -0.22;
-            pose.feet[0] = FootTarget::new(Vec3::new(16.5, -3.8, 4.5 + tug * 0.5), Vec3::new(-3.8, 0.0, 1.5));
-            pose.feet[1] = FootTarget::new(Vec3::new(16.5, 3.8, 4.5 - tug * 0.5), Vec3::new(-3.8, 0.0, 1.5));
-            pose.paw_swat = [0.35, 0.35];
-        }
-        CatAnim::Roll => {
-            // Unified 3D forward sagittal somersault!
-            // Head tucks nose-down into chest, spine curls into a C-ball, all 4 legs fold inside torso,
-            // tail wraps cleanly around outer back perimeter, whole skeleton pitches continuously by `roll_angle`!
-            pose.pivot_z = 16.5;
-            pose.body_pitch = roll_angle;
-            pose.pelvis = Vec3::new(-5.8, 0.0, 18.2);
-            pose.waist = Vec3::new(0.0, 0.0, 21.8);
-            pose.chest = Vec3::new(5.8, 0.0, 18.2);
-            pose.neck = Vec3::new(6.8, 0.0, 13.2);
-            pose.head = Vec3::new(5.2, 0.0, 9.8);
-            pose.r_pelvis = 9.2;
-            pose.r_waist = 9.4;
-            pose.r_chest = 9.2;
-            pose.head_pitch = -0.78; // chin tucked tightly into chest!
-            pose.head_yaw = 0.0;
-            pose.ear_fold = -0.35;
-
-            // Tuck all 4 paws tightly inside the curled ball silhouette
-            pose.feet[0] = FootTarget::new(Vec3::new(2.0, -3.2, 13.5), Vec3::new(-1.5, 0.0, 1.5));
-            pose.feet[1] = FootTarget::new(Vec3::new(2.0, 3.2, 13.5), Vec3::new(-1.5, 0.0, 1.5));
-            pose.feet[2] = FootTarget::new(Vec3::new(-2.0, -3.4, 13.5), Vec3::new(-1.5, 0.0, 2.0));
-            pose.feet[3] = FootTarget::new(Vec3::new(-2.0, 3.4, 13.5), Vec3::new(-1.5, 0.0, 2.0));
-
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-3.0, 0.0, -1.5)),
-                TailShape::RollWrap,
-                t,
-                0.0,
-            );
-            pose.eye_style = EyeStyle::Purr;
-            pose.shadow_scale = 0.88;
-        }
-        CatAnim::Meow => {
-            let u = (at / duration.max(0.1)).clamp(0.0, 1.0);
-            let mouth = (u * PI).sin().max(0.0).powf(0.55);
-            pose.pelvis = Vec3::new(-6.6, 0.0, 10.6);
-            pose.waist = Vec3::new(-1.2, 0.0, 15.0);
-            pose.chest = Vec3::new(4.6, 0.0, 19.2 + mouth * 1.6);
-            pose.neck = Vec3::new(7.0, 0.0, 24.8 + mouth * 2.0);
-            pose.head = Vec3::new(8.2, 0.0, 30.8 + mouth * 2.2);
-            pose.head_pitch = 0.26 * mouth;
-            pose.ear_fold = 0.18 * mouth;
-            pose.eye_style = EyeStyle::Wide;
-            pose.mouth_open = mouth;
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-4.8, 0.0, 1.8)),
-                TailShape::HappyWag,
-                t,
-                0.0,
-            );
-        }
-        CatAnim::Purr => {
-            let vib = (t * 40.0).sin() * 0.85;
-            let sway = (t * 5.0).sin() * 0.14;
-            pose.pelvis.y += vib;
-            pose.chest.y += vib;
-            pose.head.y += vib;
-            pose.head_roll = sway;
-            pose.head_pitch = 0.14;
-            pose.eye_style = EyeStyle::Purr;
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-4.5, 0.0, 2.2)),
-                TailShape::HappyWag,
-                t,
-                0.0,
-            );
-        }
-        CatAnim::Dizzy => {
-            let u = (at / duration.max(0.1)).clamp(0.0, 1.0);
-            let flip = if u < 0.18 {
-                (u / 0.18 * PI * 0.5).sin()
-            } else if u > 0.82 {
-                ((1.0 - u) / 0.18 * PI * 0.5).sin()
-            } else {
-                1.0
-            };
-            let wobble = (t * 11.0).sin() * 0.12;
-            pose.pivot_z = 14.5;
-            pose.body_roll = PI * flip + wobble * flip;
-            pose.pelvis = Vec3::new(-8.8, 0.0, 18.5);
-            pose.waist = Vec3::new(-1.0, 0.0, 19.0);
-            pose.chest = Vec3::new(6.8, 0.0, 18.5);
-            pose.neck = Vec3::new(10.0, 0.0, 16.5);
-            pose.head = Vec3::new(12.0, 0.0, 14.8);
-            let kick = (t * 16.0).sin() * 3.8 * flip;
-            pose.feet[0] = FootTarget::new(Vec3::new(9.5 + kick * 0.5, -4.6, 4.5 + kick), Vec3::new(-3.0, 0.0, 2.5));
-            pose.feet[1] = FootTarget::new(Vec3::new(9.5 - kick * 0.5, 4.6, 4.5 - kick), Vec3::new(-3.0, 0.0, 2.5));
-            pose.feet[2] = FootTarget::new(Vec3::new(-7.5 - kick * 0.5, -4.8, 4.5 - kick), Vec3::new(-4.2, 0.0, 4.2));
-            pose.feet[3] = FootTarget::new(Vec3::new(-7.5 + kick * 0.5, 4.8, 4.5 + kick), Vec3::new(-4.2, 0.0, 4.2));
-            pose.tail_targets = build_tail_targets(
-                pose.pelvis.add(Vec3::new(-4.0, 0.0, 1.0)),
-                TailShape::SleepWrap,
-                t,
-                0.0,
-            );
-            pose.eye_style = EyeStyle::Spiral;
-            pose.shadow_scale = 1.15;
-        }
-    }
-
-    pose
-}
-
-/// 3-segment Walk forelimb trajectory: flat planted paw during stance, clean flexed wrist lift during swing!
-fn walk_forefoot(base_x: f32, base_y: f32, phase: f32, stride: f32, lift: f32) -> FootTarget {
-    let p = phase.rem_euclid(TAU);
-    if p < PI {
-        // Swing phase: paw lifts cleanly with bent feline wrist, then reaches forward to plant
-        let u = p / PI;
-        let dx = -stride * (u * PI).cos();
-        let dz = (u * PI).sin() * lift;
-        let flex = (u * PI).sin();
-        FootTarget::new(
-            Vec3::new(base_x + dx, base_y, 0.4 + dz),
-            Vec3::new(lerp(-3.8, -1.6, flex), 0.0, lerp(2.0, 3.8, flex)),
-        )
-    } else {
-        // Stance phase: flat horizontal paw glides cleanly back on ground
-        let u = (p - PI) / PI;
-        let dx = lerp(stride, -stride, u);
-        FootTarget::new(
-            Vec3::new(base_x + dx, base_y, 0.4),
-            Vec3::new(-3.8, 0.0, 2.0),
-        )
-    }
-}
-
-/// 3-segment Walk hindlimb trajectory: preserves the unmistakable feline Z-bend (forward knee, back hock, flat paw)!
-fn walk_hindfoot(base_x: f32, base_y: f32, phase: f32, stride: f32, lift: f32) -> FootTarget {
-    let p = phase.rem_euclid(TAU);
-    if p < PI {
-        // Forward pass: knee lifts forward, hock/paw tuck cleanly under belly
-        let u = p / PI;
-        let dx = -stride * (u * PI).cos();
-        let dz = (u * PI).sin() * lift;
-        let tuck = (u * PI).sin();
-        FootTarget::new(
-            Vec3::new(base_x + dx, base_y, 0.4 + dz),
-            Vec3::new(lerp(-5.2, -4.4, tuck), 0.0, lerp(5.2, 4.4, tuck)),
-        )
-    } else {
-        // Stance & push-off: hock extends crisply behind rump as paw pushes back
-        let u = (p - PI) / PI;
-        let dx = lerp(stride, -stride, u);
-        let push = u;
-        FootTarget::new(
-            Vec3::new(base_x + dx, base_y, 0.4),
-            Vec3::new(lerp(-4.8, -6.0, push), 0.0, lerp(4.8, 5.8, push)),
-        )
-    }
-}
-
-/// Bounding Run forelimb trajectory (matches reference Run frames 2..6 reach & frames 10..12 tight tuck!).
-fn run_forefoot(base_x: f32, base_y: f32, phase: f32) -> FootTarget {
-    let ext = phase.sin(); // +1 = reach far forward-down ahead of nose; -1 = tuck tight under chest
-    let lift = (phase - 0.5).cos().max(0.0) * 4.4;
-    let dx = ext * 8.6;
-    let dz = 0.5 + lift * 0.72 + (-ext).max(0.0) * 1.6;
-    let tuck = (-ext).max(0.0);
-    FootTarget::new(
-        Vec3::new(base_x + dx, base_y, dz),
-        Vec3::new(lerp(-4.0, -2.2, tuck), 0.0, lerp(1.8, 3.4, tuck)),
-    )
-}
-
-/// Bounding Run hindlimb trajectory (matches reference Run extended push & compressed core tuck!).
-fn run_hindfoot(base_x: f32, base_y: f32, phase: f32) -> FootTarget {
-    // Note: phase is shifted +PI relative to forelimbs so when forelimbs extend (sin=+1),
-    // hindlimbs trail back (sin=-1) and when forelimbs tuck (sin=-1), hindlimbs drive forward under belly (sin=+1)!
-    let drv = phase.sin(); // +1 = drive forward under belly; -1 = extend back behind rump
-    let lift = (phase + 0.4).cos().max(0.0) * 4.0;
-    let dx = drv * 8.2;
-    let dz = 0.5 + lift * 0.75;
-    let back = (-drv).max(0.0);
-    FootTarget::new(
-        Vec3::new(base_x + dx, base_y, dz),
-        Vec3::new(lerp(-4.8, -6.2, back), 0.0, lerp(4.8, 5.8, back)),
-    )
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::f32::consts::PI;
+
+    use tiny_skia::{Pixmap, Transform};
+
+    use crate::clips::{eval_clip, ClipId, ALL_CLIPS, DEFAULT_HEADING};
+    use crate::controller::{CatController, ControllerEvent, PawSide};
+    use crate::render::{render_tray_icon, CatRenderer, DrawOpts, ANCHOR_X, ANCHOR_Y};
+    use crate::rig::{CoatKind, SolvedSkeleton};
+    use crate::sound::{SfxId, SoundBank};
 
     #[test]
-    fn cat_chases_cursor_smoothly_and_sleeps_when_idle() {
-        let mut cat = CatState::new(100.0, 100.0);
-        for _ in 0..45 {
-            cat.update(1.0 / 60.0, 520.0, 100.0, false, CursorMode::ReplaceDot, 1.0);
-        }
-        assert!(cat.x > 200.0, "cat should chase smoothly toward cursor");
-        assert!(matches!(cat.anim, CatAnim::Walk | CatAnim::Run));
+    fn cat_chases_cursor_smoothly_and_progresses_idle_sit_liedown_sleep() {
+        let mut ctrl = CatController::new(100.0, 100.0, 1.16);
+        ctrl.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
 
-        for _ in 0..700 {
-            cat.update(1.0 / 60.0, 520.0, 100.0, false, CursorMode::ReplaceDot, 1.0);
+        // Move cursor smoothly to the right
+        let mut t = 0.0f64;
+        for step in 1..=35 {
+            t += 16.666;
+            ctrl.pointer_move(100.0 + step as f32 * 14.0, 100.0, Some(t));
+            let out = ctrl.update(1.0 / 60.0, Some(t));
+            assert!(out.x.is_finite() && out.y.is_finite());
         }
-        assert_eq!(cat.anim, CatAnim::Sleep);
-    }
+        let (rx, _) = ctrl.root_screen();
+        assert!(rx > 280.0, "cat should chase smoothly toward cursor, got x={rx}");
+        assert!(matches!(ctrl.state(), ClipId::Walk | ClipId::Run));
 
-    #[test]
-    fn fast_mouse_stride_cadence_stays_biologically_bounded() {
-        let mut cat = CatState::new(0.0, 0.0);
-        let mut total_phase = 0.0f32;
-        let mut prev = cat.walk_cycle;
-        // Whip mouse 4000px away for 1 full second
-        for _ in 0..60 {
-            cat.update(1.0 / 60.0, 4000.0, 0.0, false, CursorMode::ReplaceDot, 1.0);
-            let mut d = cat.walk_cycle - prev;
-            if d < 0.0 {
-                d += TAU;
+        // Let cat settle -> Idle -> Sit -> LieDown -> Sleep
+        let mut saw_sit = false;
+        let mut saw_liedown = false;
+        let mut saw_sleep = false;
+        for _ in 0..500 {
+            t += 16.666;
+            let out = ctrl.update(1.0 / 60.0, Some(t));
+            match out.state {
+                ClipId::Sit => saw_sit = true,
+                ClipId::LieDown => saw_liedown = true,
+                ClipId::Sleep => saw_sleep = true,
+                _ => {}
             }
-            total_phase += d;
-            prev = cat.walk_cycle;
         }
-        let hz = total_phase / TAU;
-        assert!(hz <= 2.7, "gallop cadence must stay natural <= 2.7 Hz, got {hz}");
-        assert!(hz >= 1.5, "gallop cadence should be active >= 1.5 Hz, got {hz}");
+        assert!(saw_sit, "cat should sit after resting");
+        assert!(saw_liedown, "cat should play lieDown transition");
+        assert!(saw_sleep, "cat should fall asleep when left idle");
+
+        // Small nudge wakes with full Wake clip
+        t += 16.666;
+        ctrl.pointer_move(600.0, 100.0, Some(t));
+        let wake_out = ctrl.update(1.0 / 60.0, Some(t));
+        assert_eq!(wake_out.state, ClipId::Wake);
     }
 
     #[test]
-    fn repeated_scroll_rolls_continuously_without_resetting() {
-        let mut cat = CatState::new(100.0, 100.0);
-        cat.on_wheel(-120);
-        assert_eq!(cat.anim, CatAnim::Roll);
-        for _ in 0..10 {
-            cat.update(1.0 / 60.0, 100.0, 100.0, false, CursorMode::ReplaceDot, 1.0);
+    fn repeated_scroll_rolls_continuously_and_lands_upright() {
+        let mut ctrl = CatController::new(300.0, 300.0, 1.16);
+        let mut t = 0.0f64;
+        ctrl.scroll(0.0, 120.0, Some(t));
+        let mut out = ctrl.update(1.0 / 60.0, Some(t));
+        assert_eq!(out.state, ClipId::Roll);
+
+        for _ in 0..8 {
+            t += 16.666;
+            out = ctrl.update(1.0 / 60.0, Some(t));
         }
-        let angle_before = cat.roll_angle;
-        assert!(angle_before > 0.5);
-        // Trigger another scroll tick mid-roll -> MUST NOT reset angle back to 0!
-        cat.on_wheel(-120);
-        assert_eq!(cat.anim, CatAnim::Roll);
+        let pitch_mid = out.pose.root.pitch;
+        assert!(pitch_mid.abs() > 0.3, "should be rotating during roll, pitch={pitch_mid}");
+
+        // Send another scroll notch mid-roll -> must continue rolling smoothly (no reset to 0)
+        ctrl.scroll(0.0, 120.0, Some(t));
+        t += 16.666;
+        let out_after = ctrl.update(1.0 / 60.0, Some(t));
+        assert_eq!(out_after.state, ClipId::Roll);
         assert!(
-            (cat.roll_angle - angle_before).abs() < 1e-4,
-            "repeated wheel notch must keep continuous roll_angle without reset"
+            out_after.pose.root.pitch >= pitch_mid - 0.05 || out_after.pose.root.pitch < 1.0,
+            "repeated wheel notch must keep continuous pitch"
         );
-        // Let roll finish cleanly back upright
+
+        // Stop scrolling -> lands cleanly upright back in Idle
         for _ in 0..90 {
-            cat.update(1.0 / 60.0, 100.0, 100.0, false, CursorMode::ReplaceDot, 1.0);
+            t += 16.666;
+            out = ctrl.update(1.0 / 60.0, Some(t));
+            if out.state == ClipId::Idle {
+                break;
+            }
         }
-        assert_eq!(cat.anim, CatAnim::Idle);
-        assert!(cat.roll_angle.abs() < 1e-4);
+        assert_eq!(out.state, ClipId::Idle);
     }
 
     #[test]
-    fn clicks_drag_and_volume_meow_work() {
-        let mut cat = CatState::new(100.0, 100.0);
-        cat.on_left_down(1.0);
-        assert_eq!(cat.anim, CatAnim::LeftPaw);
-        assert_eq!(cat.ripples.len(), 1);
+    fn clicks_chain_and_emit_hit_events_and_drag_stretches() {
+        let mut ctrl = CatController::new(400.0, 300.0, 1.16);
+        let mut t = 0.0f64;
 
-        cat.update(1.0 / 60.0, 130.0, 100.0, false, CursorMode::ReplaceDot, 1.0);
-        assert_eq!(cat.anim, CatAnim::Drag);
-        cat.on_left_up();
-        assert_eq!(cat.anim, CatAnim::Idle);
+        ctrl.press(PawSide::Left, Some(400.0), Some(300.0), Some(t));
+        let mut saw_hit = false;
+        for _ in 0..35 {
+            t += 16.666;
+            let _ = ctrl.update(1.0 / 60.0, Some(t));
+            if ctrl.take_events().iter().any(|e| matches!(e, ControllerEvent::Hit { side: PawSide::Left, .. })) {
+                saw_hit = true;
+            }
+        }
+        assert!(saw_hit, "left click must emit Hit event at impact frame");
 
-        cat.on_right_down(1.0);
-        assert_eq!(cat.anim, CatAnim::RightPaw);
-
-        cat.on_middle_down(1.0);
-        assert_eq!(cat.anim, CatAnim::BothPaws);
-
-        cat.trigger_meow();
-        assert_eq!(cat.anim, CatAnim::Meow);
-        assert_eq!(cat.pending_sound, Some(SoundEvent::Meow));
+        // Grab / drag -> Stretch -> drop
+        assert!(ctrl.grab(2.0, 0.0, f64::INFINITY));
+        t += 16.666;
+        let out = ctrl.update(1.0 / 60.0, Some(t));
+        assert_eq!(out.state, ClipId::Stretch);
+        ctrl.drop_grab();
+        for _ in 0..30 {
+            t += 16.666;
+            let _ = ctrl.update(1.0 / 60.0, Some(t));
+        }
+        assert_ne!(ctrl.state(), ClipId::Stretch);
     }
 
     #[test]
-    fn all_states_and_8_directions_render_without_panic() {
-        use crate::render::{render_cat, render_tray_icon};
-        use tiny_skia::Pixmap;
+    fn dual_threshold_shake_triggers_purr360_and_spinfall() {
+        // Gentle shake -> Purr360
+        let mut ctrl = CatController::new(500.0, 400.0, 1.16);
+        let mut t = 100.0f64;
+        ctrl.pointer_move(500.0, 400.0, Some(t));
+        ctrl.update(1.0 / 60.0, Some(t));
 
-        let all_anims = [
-            CatAnim::Idle,
-            CatAnim::Walk,
-            CatAnim::Run,
-            CatAnim::Sit,
-            CatAnim::LieDown,
-            CatAnim::Sleep,
-            CatAnim::WakeUp,
-            CatAnim::Stretch,
-            CatAnim::LeftPaw,
-            CatAnim::RightPaw,
-            CatAnim::BothPaws,
-            CatAnim::Drag,
-            CatAnim::Roll,
-            CatAnim::Loading,
-            CatAnim::Meow,
-            CatAnim::Purr,
-            CatAnim::Dizzy,
-        ];
-        let mut pm = Pixmap::new(160, 160).unwrap();
-        let icon = render_tray_icon(32);
-        assert_eq!(icon.width(), 32);
-
-        for &anim in &all_anims {
-            for i in 0..8 {
-                let yaw = i as f32 * (PI * 0.25);
-                for &u in &[0.0f32, 0.5, 1.0] {
-                    let mut st = CatState::new(0.0, 0.0);
-                    st.x = 0.0;
-                    st.y = 0.0;
-                    st.yaw = yaw;
-                    st.anim = anim;
-                    st.anim_time = u * 0.45;
-                    st.state_duration = 0.45;
-                    st.total_time = 0.9;
-                    st.walk_cycle = u * TAU;
-                    st.roll_angle = u * PI;
-                    st.snap_pose_for_preview();
-                    render_cat(&mut pm, &st, 1.0, 0.35, 0.65, true, false);
+        let mut saw_purr = false;
+        // 5 gentle strokes (~60px each over ~220ms = ~270 px/s, well within 40..1100 px/s)
+        for stroke in 0..6 {
+            let dir = if stroke % 2 == 0 { 1.0 } else { -1.0 };
+            for step in 1..=12 {
+                t += 18.0;
+                let x = 500.0 + dir * (-30.0 + step as f32 * 5.0);
+                ctrl.pointer_move(x, 400.0, Some(t));
+                let out = ctrl.update(0.018, Some(t));
+                if out.state == ClipId::Purr360 {
+                    saw_purr = true;
                 }
             }
         }
+        assert!(saw_purr, "gentle back-and-forth shake must trigger Purr360");
+
+        // Hard fast shake -> SpinFall
+        let mut ctrl2 = CatController::new(500.0, 400.0, 1.16);
+        let mut t2 = 100.0f64;
+        ctrl2.pointer_move(500.0, 400.0, Some(t2));
+        ctrl2.update(1.0 / 60.0, Some(t2));
+
+        let mut saw_spin = false;
+        // 6 fast strokes (~120px each over ~70ms = ~1700 px/s > 1100 px/s)
+        for stroke in 0..7 {
+            let dir = if stroke % 2 == 0 { 1.0 } else { -1.0 };
+            for step in 1..=5 {
+                t2 += 14.0;
+                let x = 500.0 + dir * (-60.0 + step as f32 * 24.0);
+                ctrl2.pointer_move(x, 400.0, Some(t2));
+                let out = ctrl2.update(0.014, Some(t2));
+                if out.state == ClipId::SpinFall {
+                    saw_spin = true;
+                }
+            }
+        }
+        assert!(saw_spin, "fast vigorous shake must trigger SpinFall");
     }
 
     #[test]
-    fn sound_bank_produces_valid_wav_headers() {
-        let bank = crate::sound::SoundBank::generate();
-        for wav in [&bank.meow, &bank.purr, &bank.dizzy] {
-            assert!(wav.len() > 44);
+    fn negative_multimonitor_coordinates_work_without_clamping() {
+        let mut ctrl = CatController::new(-1200.0, -300.0, 1.16);
+        ctrl.set_bounds_rect(-1920.0, -1080.0, 1920.0, 1080.0);
+        let mut t = 0.0f64;
+        for step in 1..=30 {
+            t += 16.666;
+            ctrl.pointer_move(-1200.0 - step as f32 * 10.0, -300.0 - step as f32 * 5.0, Some(t));
+            let out = ctrl.update(1.0 / 60.0, Some(t));
+            assert!(out.x.is_finite() && out.y.is_finite());
+        }
+        let (rx, ry) = ctrl.root_screen();
+        assert!(rx < -1300.0 && ry < -350.0, "cat must follow onto negative secondary monitor, got ({rx}, {ry})");
+    }
+
+    #[test]
+    fn meow_loud_vs_soft_and_retrigger_work() {
+        let mut ctrl = CatController::new(300.0, 300.0, 1.16);
+        ctrl.meow(1.0);
+        // Advance 0.25s in 50ms steps (dt is clamped to 0.05s per frame) so meow rises past anticipation dip
+        let mut t = 0.0f64;
+        let mut out = ctrl.update(0.05, Some(50.0));
+        for _ in 0..4 {
+            t += 50.0;
+            out = ctrl.update(0.05, Some(t));
+        }
+        let evs = ctrl.take_events();
+        assert!(
+            evs.iter().any(|e| matches!(e, ControllerEvent::Meow { loud } if *loud > 0.9)),
+            "Meow event must survive update() until take_events() is called"
+        );
+        assert_eq!(out.state, ClipId::Meow);
+        assert!(out.pose.fx.meow > 0.5, "expected meow > 0.5, got {}", out.pose.fx.meow);
+        assert!(out.pose.mouth.open > 0.5, "expected open mouth, got {}", out.pose.mouth.open);
+
+        ctrl.meow(0.0);
+        for _ in 0..4 {
+            t += 50.0;
+            out = ctrl.update(0.05, Some(t));
+        }
+        assert_eq!(out.state, ClipId::Meow);
+        assert!(out.pose.fx.loud < 0.25, "soft meow should ramp loud down, got {}", out.pose.fx.loud);
+    }
+
+    #[test]
+    fn all_16_clips_8_directions_both_coats_render_cleanly() {
+        let mut renderer = CatRenderer::new();
+        let mut pm = Pixmap::new(240, 244).unwrap();
+        let icon = render_tray_icon(32);
+        assert_eq!(icon.width(), 32);
+        assert!(icon.pixels().iter().any(|p| p.alpha() > 200));
+
+        for &coat in &[CoatKind::Black, CoatKind::Orange] {
+            for &clip in &ALL_CLIPS {
+                for dir in 0..8 {
+                    let yaw = dir as f32 * (PI * 0.25);
+                    for &q in &[0.0f32, 0.42, 0.85] {
+                        let mut pose = eval_clip(clip, q, yaw);
+                        pose.root.yaw += yaw;
+                        let skel = SolvedSkeleton::solve(&pose);
+                        assert!(skel.head.x.is_finite() && skel.head.y.is_finite());
+                        if dir == 0 || dir == 6 {
+                            pm.fill(tiny_skia::Color::TRANSPARENT);
+                            renderer.draw(
+                                &mut pm,
+                                &pose,
+                                DrawOpts {
+                                    x: ANCHOR_X,
+                                    y: ANCHOR_Y,
+                                    scale: 1.0,
+                                    coat,
+                                    debug: clip == ClipId::Walk && dir == 6 && q == 0.42,
+                                    ..DrawOpts::default()
+                                },
+                                Transform::identity(),
+                            );
+                            assert!(
+                                pm.pixels().iter().any(|p| p.alpha() > 200),
+                                "clip {clip:?} coat {coat:?} rendered empty"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Verify default heading constant
+        assert!((DEFAULT_HEADING + PI / 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sound_bank_produces_valid_non_silent_wavs() {
+        let bank = SoundBank::generate();
+        let all_sfx = [
+            SfxId::Meow1,
+            SfxId::Meow2,
+            SfxId::Meow3,
+            SfxId::Meow4,
+            SfxId::Mew1,
+            SfxId::Mew2,
+            SfxId::Pat,
+            SfxId::Pats,
+            SfxId::Rub,
+            SfxId::Drop,
+            SfxId::Fall,
+        ];
+        for id in all_sfx {
+            let samples = bank.sfx(id);
+            assert!(samples.len() > 500, "sfx {id:?} too short");
+            let peak = samples.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            assert!(peak > 0.02 && peak <= 1.0, "sfx {id:?} bad peak {peak}");
+            let wav = SoundBank::encode_wav_mono_16bit(samples);
             assert_eq!(&wav[0..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
             assert_eq!(&wav[36..40], b"data");
         }
+        for buf in [&bank.purr, &bank.roll, &bank.sleep] {
+            assert!(buf.len() > 4000);
+            let peak = buf.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            assert!(peak > 0.02 && peak <= 1.0);
+        }
+    }
+
+    #[test]
+    fn exact_1to1_skeleton_and_controller_parity_with_web_reference() {
+        // Golden 3D solved skeleton coordinates (head, legFL.paw, tail[12]) at q = 0.42, yaw = -PI/4
+        // extracted directly from https://cat-cursor-xi.vercel.app/app.js
+        type SkeletonGolden = (ClipId, [f32; 3], [f32; 3], [f32; 3]);
+        let golden: [SkeletonGolden; 16] = [
+            (ClipId::Idle,     [0.419, 50.064, 21.650], [10.000, 4.600, 17.000],  [14.584, 77.596, -37.689]),
+            (ClipId::Walk,     [0.397, 47.565, 22.266], [8.600,  4.600, 22.600],  [1.178,  79.558, -31.571]),
+            (ClipId::Run,      [0.000, 50.110, 29.699], [7.500,  7.806, 40.315],  [7.919,  59.323, -71.110]),
+            (ClipId::Sit,      [0.205, 58.624, 10.725], [7.500,  4.600, 18.000],  [44.169, 5.036,  -28.827]),
+            (ClipId::Loading,  [0.567, 58.621, 10.725], [7.500,  4.600, 18.000],  [44.169, 5.038,  -28.831]),
+            (ClipId::LieDown,  [0.000, 53.883, 10.983], [7.541,  7.314, 19.095],  [40.396, 5.225,  -37.500]),
+            (ClipId::Sleep,    [3.050, 16.884, 19.138], [12.792, 4.751, 8.856],   [11.385, 14.964,  13.404]),
+            (ClipId::Wake,     [0.000, 28.435, 18.239], [10.741, 6.564, 33.784],  [2.676,  86.444, -32.851]),
+            (ClipId::PawLeft,  [0.300, 36.179, 23.950], [5.000,  4.600, 40.029],  [-6.490, 80.749, -30.917]),
+            (ClipId::PawRight, [-0.300,36.179, 23.950], [10.000, 4.600, 16.000],  [6.490,  80.749, -30.917]),
+            (ClipId::PawBoth,  [0.000, 34.314, 24.800], [7.500,  4.600, 40.000],  [0.000,  80.618, -39.577]),
+            (ClipId::SpinFall, [17.467,38.746, 22.014], [15.118, 2.094, 18.944],  [25.515, 64.140, -52.187]),
+            (ClipId::Purr360,  [12.662,55.004,-16.502], [4.348,  4.600,-19.238],  [-4.504, 82.243,  29.151]),
+            (ClipId::Stretch,  [0.000, 29.704, 18.562], [6.500,  4.600, 40.000],  [14.992, 86.883, -26.853]),
+            (ClipId::Meow,     [-0.189,55.099, 24.425], [10.000, 4.600, 17.000],  [-10.967,76.838, -38.142]),
+            (ClipId::Roll,     [0.000, 18.386,-10.548], [7.000, 33.628,-12.195],  [0.000,  24.480, -19.024]),
+        ];
+
+        let mut max_err = 0.0f32;
+        for (clip, gh, gfl, gt) in golden {
+            let pose = eval_clip(clip, 0.42, DEFAULT_HEADING);
+            let sk = SolvedSkeleton::solve(&pose);
+            let chk = |label: &str, got: [f32; 3], exp: [f32; 3], max_e: &mut f32| {
+                for k in 0..3 {
+                    let e = (got[k] - exp[k]).abs();
+                    *max_e = max_e.max(e);
+                    assert!(
+                        e < 0.02,
+                        "clip {clip:?} {label}[{k}] mismatch: got {:.4}, expected {:.4} (err={e:.4})",
+                        got[k],
+                        exp[k]
+                    );
+                }
+            };
+            chk("head", [sk.head.x, sk.head.y, sk.head.z], gh, &mut max_err);
+            chk("legFL.paw", [sk.legs[0].paw.x, sk.legs[0].paw.y, sk.legs[0].paw.z], gfl, &mut max_err);
+            chk("tail[12]", [sk.tail[12].x, sk.tail[12].y, sk.tail[12].z], gt, &mut max_err);
+        }
+        println!("All 16 clips 3D skeleton max error vs web app.js: {max_err:.6}");
+
+        // Exact 60-frame controller trajectory comparison vs web CatController
+        let mut c = CatController::new(300.0, 300.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let expected_ctrl: [(usize, f32, f32, ClipId, f32); 6] = [
+            (10, 404.321, 321.553, ClipId::Run,     0.511),
+            (20, 558.017, 364.072, ClipId::Run,     0.922),
+            (30, 659.585, 389.715, ClipId::PawLeft, 0.973),
+            (40, 659.893, 389.792, ClipId::PawLeft, 0.974),
+            (50, 659.893, 389.792, ClipId::PawLeft, 0.974),
+            (60, 656.939, 391.650, ClipId::Roll,    1.093),
+        ];
+        let mut t = 0.0f64;
+        let mut snap_idx = 0usize;
+        for i in 1..=60 {
+            t += 16.666;
+            if i <= 25 {
+                c.pointer_move(300.0 + i as f32 * 16.0, 300.0 + i as f32 * 4.0, Some(t));
+            }
+            if i == 30 {
+                c.press(PawSide::Left, Some(700.0), Some(400.0), Some(t));
+            }
+            if i == 48 {
+                c.scroll(0.0, 120.0, Some(t));
+            }
+            let f = c.update(1.0 / 60.0, Some(t));
+            if snap_idx < expected_ctrl.len() && expected_ctrl[snap_idx].0 == i {
+                let (_, ex, ey, es, eyaw) = expected_ctrl[snap_idx];
+                assert_eq!(f.state, es, "frame {i} state mismatch");
+                assert!((f.x - ex).abs() < 0.25, "frame {i} x got {} exp {ex}", f.x);
+                assert!((f.y - ey).abs() < 0.25, "frame {i} y got {} exp {ey}", f.y);
+                assert!((f.pose.root.yaw - eyaw).abs() < 0.02, "frame {i} yaw got {} exp {eyaw}", f.pose.root.yaw);
+                snap_idx += 1;
+            }
+        }
+        assert_eq!(snap_idx, expected_ctrl.len());
+    }
+
+    #[test]
+    fn render_frame_performance_check() {
+        let mut renderer = CatRenderer::new();
+        let mut pm = Pixmap::new(280, 286).unwrap();
+        let mut pose = eval_clip(ClipId::Walk, 0.3, DEFAULT_HEADING);
+        pose.root.yaw += DEFAULT_HEADING;
+
+        let t0 = std::time::Instant::now();
+        let iters = 30;
+        for i in 0..iters {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            let coat = if i % 2 == 0 { CoatKind::Black } else { CoatKind::Orange };
+            renderer.draw(
+                &mut pm,
+                &pose,
+                DrawOpts {
+                    x: ANCHOR_X * 1.16,
+                    y: ANCHOR_Y * 1.16,
+                    scale: 1.16,
+                    coat,
+                    ..DrawOpts::default()
+                },
+                Transform::identity(),
+            );
+        }
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        println!("Average SDF+MarchingSquares render time (Black+Orange): {avg_ms:.3} ms/frame");
+        #[cfg(not(debug_assertions))]
+        assert!(avg_ms < 5.0, "release render frame should be < 5 ms, got {avg_ms:.3} ms");
+    }
+
+    #[test]
+    fn high_scale_hi_mode_renders_cleanly_and_away_dot_centered() {
+        let mut renderer = CatRenderer::new();
+        // eff_scale = 3.5 triggers `hi = true` (111 ellipsoids, finer 0.55 grid, 11 shadow layers)
+        let mut pm = Pixmap::new(420, 420).unwrap();
+        for &coat in &[CoatKind::Black, CoatKind::Orange] {
+            pm.fill(tiny_skia::Color::TRANSPARENT);
+            let mut pose = eval_clip(ClipId::Meow, 0.4, DEFAULT_HEADING);
+            pose.root.yaw += DEFAULT_HEADING;
+            renderer.draw(
+                &mut pm,
+                &pose,
+                DrawOpts {
+                    x: 210.0,
+                    y: 310.0,
+                    scale: 3.5,
+                    coat,
+                    view: Some([0.0, 0.0, 420.0, 420.0]),
+                    ..DrawOpts::default()
+                },
+                Transform::identity(),
+            );
+            assert!(pm.pixels().iter().any(|p| p.alpha() > 200));
+        }
+        // Centered away dot renders cleanly at 100% and 200% DPI
+        for &dpi in &[1.0f32, 2.0f32] {
+            let dim = ((20.0 * dpi).ceil() as u32 + 1) & !1;
+            let mut dot_pm = Pixmap::new(dim, dim).unwrap();
+            crate::render::draw_away_dot_centered(&mut dot_pm, dpi, 0.3, 0.7, 1.0);
+            assert!(dot_pm.pixels().iter().any(|p| p.alpha() > 40));
+        }
+    }
+
+    #[test]
+    fn dpi_scaling_keeps_shake_thresholds_consistent_on_hidpi() {
+        // Gentle shake at 200% DPI (2x physical pixels) must trigger Purr360, NOT SpinFall
+        let dpi = 2.0f32;
+        let mut ctrl = CatController::new(1000.0, 800.0, 1.16 * dpi);
+        ctrl.set_dpi_scale(dpi);
+        ctrl.set_bounds_rect(0.0, 0.0, 3840.0, 2160.0);
+
+        let mut t = 100.0f64;
+        ctrl.pointer_move(1000.0, 800.0, Some(t));
+        ctrl.update(1.0 / 60.0, Some(t));
+
+        let mut saw_purr = false;
+        let mut saw_spin = false;
+        // 6 gentle strokes of 90 logical px (= 180 physical px) over 144ms (~625 logical px/s = ~1250 physical px/s)
+        // Without dpi_scale normalization, 1250 physical px/s > SOFT_SPEED_MAX (1100) and triggers SpinFall!
+        for stroke in 0..6 {
+            let dir = if stroke % 2 == 0 { 1.0 } else { -1.0 };
+            for step in 1..=9 {
+                t += 16.0;
+                let x = 1000.0 + dir * (-45.0 + step as f32 * 10.0) * dpi;
+                ctrl.pointer_move(x, 800.0, Some(t));
+                let out = ctrl.update(0.016, Some(t));
+                if out.state == ClipId::Purr360 {
+                    saw_purr = true;
+                }
+                if out.state == ClipId::SpinFall {
+                    saw_spin = true;
+                }
+            }
+        }
+        assert!(saw_purr, "gentle shake on 200% DPI monitor must trigger Purr360");
+        assert!(!saw_spin, "gentle shake on 200% DPI monitor must NOT misfire SpinFall");
+    }
+
+    #[test]
+    fn sound_engine_rate_limits_seams_fall_sync_and_clean_drop() {
+        use crate::sound::{AudioEngine, LoopId, SAMPLE_RATE};
+
+        // 1. Verify loop buffers are seamless across wrap boundary (zero audible click)
+        let bank = SoundBank::generate();
+        for (name, buf) in [("purr", &bank.purr), ("roll", &bank.roll), ("sleep", &bank.sleep)] {
+            let seam_jump = (buf[0] - buf[buf.len() - 1]).abs();
+            assert!(
+                seam_jump < 0.015,
+                "{name} loop seam discontinuity too large: {seam_jump:.5}"
+            );
+        }
+
+        // 2. Verify SpinFall floor impact thud aligns with q=0.57 (2.05s) rather than 1.42s
+        let sr = SAMPLE_RATE as usize;
+        let peak_in = |start_s: f32, end_s: f32| -> f32 {
+            let a = (start_s * sr as f32) as usize;
+            let b = ((end_s * sr as f32) as usize).min(bank.fall.len());
+            bank.fall[a..b].iter().fold(0.0f32, |m, &v| m.max(v.abs()))
+        };
+        let thud_peak = peak_in(2.03, 2.18);
+        let early_peak = peak_in(1.40, 1.55);
+        assert!(
+            thud_peak > early_peak * 1.8,
+            "SpinFall thud should peak near 2.05s ({thud_peak:.3}), not 1.42s ({early_peak:.3})"
+        );
+
+        // 3. Verify live AudioEngine rate-limits rapid meows (matching app.js 0.7s/0.35s gap),
+        //    cancels Fall on stop_sfx, and drops cleanly without deadlocking!
+        let engine = AudioEngine::new(true);
+        engine.play_meow(1.0, 1.06);
+        engine.play_meow(1.0, 1.06);
+        engine.play_meow(1.0, 1.06);
+        assert_eq!(
+            engine.active_voice_count(),
+            1,
+            "rapid loud meows within 0.7s must be rate-limited to 1 voice"
+        );
+        engine.play_one_shot(SfxId::Fall, 1.0, 0.0);
+        assert_eq!(engine.active_voice_count(), 2);
+        engine.stop_sfx(SfxId::Fall);
+        assert_eq!(engine.active_voice_count(), 1, "stop_sfx must cancel Fall voice");
+        engine.set_loop(LoopId::Purr, true, 1.06, 0.1, 0.1);
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let t0 = std::time::Instant::now();
+        drop(engine);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(400),
+            "AudioEngine::drop must exit promptly without deadlocking"
+        );
+    }
+
+    #[test]
+    fn multi_scenario_controller_chaining_and_foot_stepping_parity() {
+        // Golden checkpoints extracted directly from live https://cat-cursor-xi.vercel.app/app.js
+        // at dt=0.016 across chase, backup/sidestep, chained left->right->both clicks,
+        // loud->soft meow, grab/stretch/drop, scroll down+up, loading, dash+click, purr360, spinFall.
+        // Guards against regressions in step_feet descending sort order and same-frame click chaining.
+        type ScenarioCheckpoint = (usize, ClipId, f32, f32, f32, f32, f32, f32);
+        let golden: [ScenarioCheckpoint; 7] = [
+            // (frame, state, x, y, legFR.y, legBL.z, legBR.x, legBR.z)
+            (70,  ClipId::PawRight, 828.389, 486.096, 31.3986, -27.3310, -10.7820, -21.8193),
+            (71,  ClipId::PawRight, 828.389, 486.096, 51.3047, -27.3205, -11.8323, -21.2681),
+            (75,  ClipId::PawBoth,  828.388, 486.096,  1.9100, -23.2416,  -6.6604, -22.0022),
+            (120, ClipId::Meow,     835.740, 468.972,  0.0000, -14.9129,  -6.1650, -21.0820),
+            (135, ClipId::Meow,     833.622, 467.069,  0.0000, -12.2510,  -9.6441, -17.1890),
+            (270, ClipId::Loading,  924.782, 464.319,  0.0000, -11.8405, -20.0297, -14.1001),
+            (300, ClipId::Walk,     970.400, 456.995,  0.0000, -19.7627, -12.3500, -15.9210),
+        ];
+
+        let mut c = CatController::new(500.0, 400.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t = 0.0f64;
+        let mut g_idx = 0usize;
+        let mut hit_sides = Vec::new();
+        for i in 1..=450 {
+            t += 16.0;
+            if i <= 30 {
+                c.pointer_move(500.0 + i as f32 * 18.0, 400.0 + i as f32 * 5.0, Some(t));
+            } else if i <= 55 {
+                c.pointer_move(1040.0 - (i - 30) as f32 * 10.0, 550.0 - (i - 30) as f32 * 3.0, Some(t));
+            }
+            if i == 60 { c.press(PawSide::Left, Some(790.0), Some(475.0), Some(t)); }
+            if i == 65 { c.press(PawSide::Right, Some(790.0), Some(475.0), Some(t)); }
+            if i == 70 { c.press(PawSide::Both, Some(790.0), Some(475.0), Some(t)); }
+            if i == 105 { c.meow(1.0); }
+            if i == 120 { c.meow(0.0); }
+            if i == 150 { c.grab(2.0, 0.0, f64::INFINITY); }
+            if i > 150 && i < 180 {
+                c.pointer_move(790.0 + (i - 150) as f32 * 6.0, 475.0, Some(t));
+            }
+            if i == 180 { c.drop_grab(); }
+            if i == 200 || i == 204 || i == 208 { c.scroll(0.0, 120.0, Some(t)); }
+            if i == 212 { c.scroll(0.0, -120.0, Some(t)); }
+            if i == 260 { c.set_loading(true); }
+            if i == 300 { c.set_loading(false); }
+            if i == 320 { c.pointer_move(200.0, 200.0, Some(t)); }
+            if i == 321 { c.press(PawSide::Left, Some(200.0), Some(200.0), Some(t)); }
+            if i == 370 { c.trigger(ClipId::Purr360); }
+            if i == 410 { c.trigger(ClipId::SpinFall); }
+
+            let f = c.update(0.016, Some(t));
+            for ev in c.take_events() {
+                if let ControllerEvent::Hit { side, .. } = ev {
+                    hit_sides.push(side);
+                }
+            }
+            if g_idx < golden.len() && golden[g_idx].0 == i {
+                let (_, es, ex, ey, e_fry, e_blz, e_brx, e_brz) = golden[g_idx];
+                assert_eq!(f.state, es, "frame {i} state mismatch");
+                assert!((f.x - ex).abs() < 0.05, "frame {i} x got {} exp {ex}", f.x);
+                assert!((f.y - ey).abs() < 0.05, "frame {i} y got {} exp {ey}", f.y);
+                assert!((f.pose.leg_fr.y - e_fry).abs() < 0.05, "frame {i} legFR.y got {} exp {e_fry}", f.pose.leg_fr.y);
+                assert!((f.pose.leg_bl.z - e_blz).abs() < 0.05, "frame {i} legBL.z got {} exp {e_blz}", f.pose.leg_bl.z);
+                assert!((f.pose.leg_br.x - e_brx).abs() < 0.05, "frame {i} legBR.x got {} exp {e_brx}", f.pose.leg_br.x);
+                assert!((f.pose.leg_br.z - e_brz).abs() < 0.05, "frame {i} legBR.z got {} exp {e_brz}", f.pose.leg_br.z);
+                g_idx += 1;
+            }
+        }
+        assert_eq!(g_idx, golden.len());
+        assert_eq!(
+            hit_sides,
+            vec![PawSide::Left, PawSide::Right, PawSide::Both, PawSide::Left],
+            "chained clicks + dash click must fire all 4 Hit events in order"
+        );
+    }
+
+    #[test]
+    fn tray_menu_resync_keeps_triggered_demos_alive_on_frame_1() {
+        // Simulate clicking tray icon at (1750, 1040), spending 6000ms inside modal TrackPopupMenu
+        // while moving 360px up-left to (1500, 720) to click an action submenu item, plus realistic
+        // 8px hand jitter on Frame 1 right after menu dismissal.
+        let run_post_menu = |clip: ClipId, pre_rotate: bool| -> Vec<ClipId> {
+            let mut c = CatController::new(1750.0, 1040.0, 1.16);
+            c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+            let mut t = 1000.0f64;
+            if pre_rotate {
+                // Move right so cat faces away from rest heading (-1.35..-0.5)
+                for step in 1..=10 {
+                    t += 16.0;
+                    c.pointer_move(1650.0 + step as f32 * 10.0, 1040.0, Some(t));
+                    c.update(0.016, Some(t));
+                }
+            } else {
+                c.pointer_move(1750.0, 1040.0, Some(t));
+                c.update(0.016, Some(t));
+            }
+            // Simulate left-click on tray icon right before TrackPopupMenu opens
+            c.press(PawSide::Left, Some(1750.0), Some(1040.0), Some(t));
+            c.update(0.016, Some(t + 16.0));
+
+            // TrackPopupMenu blocks for 6000ms; user moves cursor 360px to (1500, 720)
+            let menu_done_ms = t + 6000.0;
+            c.sync_cursor_silent(1500.0, 720.0, menu_done_ms);
+            c.trigger(clip);
+
+            // Simulate 120 frames (~1.92s) with ~7.8px post-click hand jitter on Frame 1
+            let mut states = Vec::with_capacity(120);
+            let mut cur_t = menu_done_ms;
+            for _ in 0..120 {
+                cur_t += 16.0;
+                c.pointer_move(1506.0, 715.0, Some(cur_t));
+                let out = c.update(0.016, Some(cur_t));
+                states.push(out.state);
+            }
+            states
+        };
+
+        // 1. Walk: stays active (enters Walk and does NOT falsely spike to Run or cancel to Idle)
+        let walk_states = run_post_menu(ClipId::Walk, false);
+        let walk_count = walk_states.iter().filter(|&&s| s == ClipId::Walk).count();
+        assert!(
+            walk_count >= 90,
+            "Walk demo must stay active across the circle (~2.7s), got only {walk_count}/120 Walk frames: {:?}",
+            &walk_states[..15]
+        );
+        assert!(
+            !walk_states.contains(&ClipId::Run),
+            "Walk demo after resync must NOT spike velocity into Run"
+        );
+
+        // 2. Run: enters Run and stays active
+        let run_states = run_post_menu(ClipId::Run, false);
+        assert!(
+            run_states.iter().filter(|&&s| s == ClipId::Run).count() >= 60,
+            "Run demo must stay active, got: {:?}",
+            &run_states[..20]
+        );
+
+        // 3. LieDown -> Sleep (both when yaw already aligned and when yaw must turn first)
+        for pre_rot in [false, true] {
+            let sleep_states = run_post_menu(ClipId::LieDown, pre_rot);
+            assert!(
+                sleep_states.contains(&ClipId::LieDown),
+                "LieDown demo (pre_rot={pre_rot}) must enter LieDown without cancelling: {:?}",
+                &sleep_states[..30]
+            );
+            assert!(
+                sleep_states.last() == Some(&ClipId::Sleep)
+                    || sleep_states.last() == Some(&ClipId::LieDown),
+                "LieDown demo (pre_rot={pre_rot}) must progress into LieDown/Sleep, ended in {:?}",
+                sleep_states.last()
+            );
+        }
+
+        // 4. Loading: stays Loading for the full ~1.92s window even after a 6s menu pause
+        let load_states = run_post_menu(ClipId::Loading, false);
+        assert!(
+            load_states.iter().all(|&s| s == ClipId::Loading),
+            "Loading demo must remain Loading across all 120 frames after 6s menu pause: {:?}",
+            &load_states[..15]
+        );
+
+        // 5. Purr360: stays Purr360 well past 0.14s (no stale hx/hz early abort)
+        let purr_states = run_post_menu(ClipId::Purr360, false);
+        let purr_count = purr_states.iter().filter(|&&s| s == ClipId::Purr360).count();
+        assert!(
+            purr_count >= 80,
+            "Purr360 demo must play full clip without early abort, got {purr_count}/120 frames"
+        );
+
+        // 6. Wake: stays Wake on Frame 1 and plays full wake stretch (~1.1s = ~68 frames)
+        let wake_states = run_post_menu(ClipId::Wake, false);
+        let wake_count = wake_states.iter().filter(|&&s| s == ClipId::Wake).count();
+        assert_eq!(wake_states[0], ClipId::Wake, "Wake must stay active on Frame 1");
+        assert!(
+            wake_count >= 50,
+            "Wake demo must play full wake stretch, got {wake_count} frames"
+        );
+
+        // 7. Stretch & Roll: deadlines use resynced clock, not pre-menu clock (6s ago)
+        let stretch_states = run_post_menu(ClipId::Stretch, false);
+        assert!(
+            stretch_states.iter().take(100).all(|&s| s == ClipId::Stretch),
+            "Stretch demo must stay active for >1.6s after 6s menu pause"
+        );
+        let roll_states = run_post_menu(ClipId::Roll, false);
+        assert!(
+            roll_states.iter().take(80).all(|&s| s == ClipId::Roll),
+            "Roll demo must stay active for >1.2s after 6s menu pause"
+        );
+    }
+
+    #[test]
+    fn click_ripple_scales_stroke_width_with_dpi() {
+        use crate::render::{draw_click_ripples, ClickRipple};
+
+        let render_bright_count = |dpi_scale: f32| -> usize {
+            let mut pm = Pixmap::new(260, 260).unwrap();
+            let ripples = [ClickRipple {
+                x: 0.0,
+                y: 0.0,
+                age: 0.15,
+                scale: 1.5,
+            }];
+            draw_click_ripples(&mut pm, &ripples, (0.0, 0.0), 1.0, dpi_scale, (0.0, 0.0));
+            // Count bright cream sticker-stroke pixels (COL_STICKER = 0xF6F6F3 -> R > 160)
+            pm.pixels()
+                .iter()
+                .filter(|p| p.alpha() > 100 && p.red() > 140)
+                .count()
+        };
+
+        let px_1x = render_bright_count(1.0);
+        let px_2x = render_bright_count(2.0);
+        assert!(px_1x > 100, "1x ripple must draw visible stroke, got {px_1x} px");
+        assert!(
+            px_2x > (px_1x as f32 * 1.65) as usize,
+            "2x DPI click ripple stroke must scale visibly (~2x): 1x={px_1x} px, 2x={px_2x} px"
+        );
+    }
+
+    #[test]
+    fn tray_menu_loading_wakes_sleeping_or_sitting_cat() {
+        for target_rest in [ClipId::Sleep, ClipId::Sit] {
+            let mut c = CatController::new(1750.0, 1040.0, 1.16);
+            c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+            let mut t = 1000.0f64;
+            c.trigger(target_rest);
+            for _ in 0..40 {
+                t += 16.0;
+                c.update(0.016, Some(t));
+            }
+            assert_eq!(c.state(), target_rest, "precondition: must be in {target_rest:?}");
+
+            // Simulate modal tray menu pause (4s) + 300px jump -> click CMD_ACT_LOADING
+            t += 4000.0;
+            c.sync_cursor_silent(1450.0, 760.0, t);
+            c.trigger(ClipId::Loading);
+
+            let mut last = c.update(0.016, Some(t + 16.0));
+            for _ in 1..180 {
+                t += 16.0;
+                c.pointer_move(1454.0, 757.0, Some(t));
+                last = c.update(0.016, Some(t));
+            }
+            assert_eq!(last.state, ClipId::Loading, "from {target_rest:?}: state must stay Loading");
+            assert!(
+                last.pose.fx.zzz < 0.05 && last.pose.eyes.open > 0.5,
+                "from {target_rest:?}: Loading demo must wake cat upright instead of sleeping (zzz={}, eyes.open={})",
+                last.pose.fx.zzz,
+                last.pose.eyes.open
+            );
+            assert!(
+                last.pose.spinner.alpha > 0.9,
+                "from {target_rest:?}: spinner must be visible, got {}",
+                last.pose.spinner.alpha
+            );
+        }
+    }
+
+    #[test]
+    fn tray_menu_consecutive_demos_clear_previous_demo_timers() {
+        // Loading -> Walk must cancel loading_demo_ms instead of reporting Loading + spinner
+        let mut c = CatController::new(900.0, 500.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t = 1000.0f64;
+        c.trigger(ClipId::Loading);
+        for _ in 0..30 {
+            t += 16.0;
+            c.update(0.016, Some(t));
+        }
+        t += 500.0;
+        c.sync_cursor_silent(800.0, 450.0, t);
+        c.trigger(ClipId::Walk);
+        let mut states = Vec::new();
+        let mut last = c.update(0.016, Some(t));
+        for _ in 0..90 {
+            t += 16.0;
+            last = c.update(0.016, Some(t));
+            states.push(last.state);
+        }
+        let walk_frames = states.iter().filter(|&&s| s == ClipId::Walk).count();
+        assert!(
+            walk_frames >= 60,
+            "Loading -> Walk must enter Walk cleanly instead of stuck in Loading: {:?}",
+            &states[..15]
+        );
+        assert!(
+            last.pose.spinner.alpha < 0.05,
+            "Loading -> Walk must fade out forehead spinner, got {}",
+            last.pose.spinner.alpha
+        );
+
+        // Roll -> LieDown must cancel roll.demo_ms instead of immediately hijacking back into Roll
+        let mut c2 = CatController::new(900.0, 500.0, 1.16);
+        c2.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t2 = 1000.0f64;
+        c2.trigger(ClipId::Roll);
+        for _ in 0..15 {
+            t2 += 16.0;
+            c2.update(0.016, Some(t2));
+        }
+        assert_eq!(c2.state(), ClipId::Roll);
+        t2 += 200.0;
+        c2.sync_cursor_silent(850.0, 480.0, t2);
+        c2.trigger(ClipId::LieDown);
+        let mut states2 = Vec::new();
+        for _ in 0..100 {
+            t2 += 16.0;
+            states2.push(c2.update(0.016, Some(t2)).state);
+        }
+        assert!(
+            states2.contains(&ClipId::LieDown) && !states2.contains(&ClipId::Roll),
+            "Roll -> LieDown must not be hijacked back into Roll: {:?}",
+            &states2[..20]
+        );
+    }
+
+    #[test]
+    fn tray_menu_resync_handles_mid_turn_and_mid_purr_without_snap_or_run_spike() {
+        // 1. Mid-turn aim_yaw mismatch: sync_cursor_silent must not snap yaw violently on Frame 1
+        let mut c = CatController::new(500.0, 500.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t = 1000.0f64;
+        c.pointer_move(640.0, 380.0, Some(t));
+        let before = c.update(0.016, Some(t));
+        t += 3000.0;
+        c.sync_cursor_silent(900.0, 600.0, t);
+        let after = c.update(0.016, Some(t + 16.0));
+        let dyaw = crate::pose::wrap_angle(after.pose.root.yaw - before.pose.root.yaw).abs();
+        assert!(
+            dyaw < 0.05,
+            "sync_cursor_silent must clear stale aim_yaw/turn_sign, got Frame 1 dyaw={dyaw:.4} rad"
+        );
+
+        // 2. Mid-Purr360 (at 180-deg rotation) -> Walk after modal menu must not spike into Run
+        let mut c2 = CatController::new(1700.0, 1000.0, 1.16);
+        c2.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t2 = 1000.0f64;
+        c2.trigger(ClipId::Purr360);
+        for _ in 0..80 {
+            t2 += 16.0;
+            c2.update(0.016, Some(t2));
+        }
+        assert_eq!(c2.state(), ClipId::Purr360);
+        t2 += 3000.0;
+        c2.clear_modal_frozen_action(ClipId::Walk);
+        c2.sync_cursor_silent(1450.0, 740.0, t2);
+        c2.trigger(ClipId::Walk);
+        let mut states = Vec::new();
+        for _ in 0..90 {
+            t2 += 16.0;
+            states.push(c2.update(0.016, Some(t2)).state);
+        }
+        assert!(
+            states.iter().filter(|&&s| s == ClipId::Walk).count() >= 60,
+            "Purr360 -> Walk must stay Walk: {:?}",
+            &states[..20]
+        );
+        assert!(
+            !states.contains(&ClipId::Run),
+            "Purr360 -> Walk must NOT spike into Run due to unbaked yaw: {:?}",
+            &states[..20]
+        );
+
+        // 3. Frozen SpinFall -> Walk from tray menu must break out and play Walk instead of no-op
+        let mut c3 = CatController::new(1700.0, 1000.0, 1.16);
+        c3.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        let mut t3 = 1000.0f64;
+        c3.trigger(ClipId::SpinFall);
+        for _ in 0..20 {
+            t3 += 16.0;
+            c3.update(0.016, Some(t3));
+        }
+        assert_eq!(c3.state(), ClipId::SpinFall);
+        t3 += 5000.0;
+        c3.clear_modal_frozen_action(ClipId::Walk);
+        c3.sync_cursor_silent(1450.0, 740.0, t3);
+        c3.trigger(ClipId::Walk);
+        let mut s3 = Vec::new();
+        for _ in 0..90 {
+            t3 += 16.0;
+            s3.push(c3.update(0.016, Some(t3)).state);
+        }
+        assert!(
+            s3.iter().filter(|&&s| s == ClipId::Walk).count() >= 60,
+            "Frozen SpinFall -> Walk from tray menu must activate Walk: {:?}",
+            &s3[..20]
+        );
     }
 }

@@ -1,8 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg_attr(not(windows), allow(dead_code))]
+mod clips;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod config;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod controller;
 mod platform;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pose;
 mod preview;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod render;
