@@ -7,6 +7,8 @@ mod preview;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod render;
 #[cfg_attr(not(windows), allow(dead_code))]
+mod rig;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod sound;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod state;

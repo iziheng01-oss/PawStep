@@ -1,10 +1,10 @@
-use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::PCWSTR;
@@ -13,14 +13,16 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
+    EnumDisplaySettingsW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB,
+    BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS,
+    HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW, SND_ASYNC,
     SND_MEMORY, SND_NODEFAULT,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
 };
@@ -43,62 +45,75 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    NIM_DELETE, NOTIFYICONDATAW, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CopyIcon, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorInfo, GetCursorPos,
-    GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetSystemCursor, SetTimer, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CURSORINFO, HCURSOR, HICON, HMENU,
-    HWND_TOPMOST, ICONINFO, IDC_APPSTARTING, IDC_WAIT, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MSG, OCR_HAND, OCR_NORMAL, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
-    RI_MOUSE_WHEEL, SPIF_SENDCHANGE, SPI_SETCURSORS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA,
-    UpdateLayeredWindow, WM_APP, WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetSystemCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackPopupMenu,
+    TranslateMessage, CURSORINFO, HCURSOR, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
+    IDC_WAIT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, OCR_HAND,
+    OCR_NORMAL, PM_REMOVE, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SPIF_SENDCHANGE,
+    SPI_SETCURSORS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
+    WM_DESTROY, WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_NULL, WM_QUERYENDSESSION,
+    WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{AppConfig, Coat, CursorMode};
+use crate::config::{AppConfig, CursorMode};
 use crate::render::{render_cat, render_tray_icon, ANCHOR_X, ANCHOR_Y, CANVAS_LOGICAL};
 use crate::sound::SoundBank;
-use crate::state::{CatState, SoundEvent};
+use crate::state::{CatAnim, CatState, SoundEvent};
 
 const WM_TRAYICON: u32 = WM_APP + 1;
-const TIMER_FRAME: usize = 1;
 const HOTKEY_PAUSE: i32 = 1;
 
-// Menu Command IDs
-const CMD_COAT_BASE: u32 = 100;
+// Tray Menu Command IDs
 const CMD_SCALE_075: u32 = 201;
 const CMD_SCALE_100: u32 = 202;
 const CMD_SCALE_135: u32 = 203;
 const CMD_SCALE_175: u32 = 204;
-const CMD_MODE_FOLLOW: u32 = 301;
-const CMD_MODE_DOT: u32 = 302;
+const CMD_MODE_DOT: u32 = 301;
+const CMD_MODE_HIDE: u32 = 302;
+const CMD_MODE_FOLLOW: u32 = 303;
 const CMD_TOGGLE_RIPPLE: u32 = 401;
 const CMD_TOGGLE_SOUND: u32 = 402;
 const CMD_TOGGLE_FULLSCREEN: u32 = 403;
-const CMD_TOGGLE_AUTOSTART: u32 = 404;
+const CMD_TOGGLE_BONES: u32 = 404;
+const CMD_TOGGLE_AUTOSTART: u32 = 405;
 const CMD_TEST_MEOW: u32 = 501;
-const CMD_TEST_DIZZY: u32 = 502;
-const CMD_TEST_SLEEP: u32 = 503;
+const CMD_TEST_STRETCH: u32 = 502;
+const CMD_TEST_DIZZY: u32 = 503;
+const CMD_TEST_SLEEP: u32 = 504;
 const CMD_TOGGLE_PAUSE: u32 = 601;
 const CMD_QUIT: u32 = 999;
 
+/// Lock-free flags bridged between `wnd_proc` and the main loop.
+/// Eliminates ALL `RefCell` re-entrancy crashes when `TrackPopupMenu` runs its modal loop!
 static CURSOR_REPLACED: AtomicBool = AtomicBool::new(false);
+static PENDING_TRAY_MENU: AtomicBool = AtomicBool::new(false);
+static PENDING_TOGGLE_PAUSE: AtomicBool = AtomicBool::new(false);
+static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static APP: RefCell<Option<WinApp>> = const { RefCell::new(None) };
+#[derive(Debug, Clone, Copy)]
+enum RawMouseEvent {
+    LeftDown,
+    LeftUp,
+    RightDown,
+    MiddleDown,
+    Wheel(i16),
 }
+
+static MOUSE_QUEUE: Mutex<Vec<RawMouseEvent>> = Mutex::new(Vec::new());
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// Guaranteed system cursor restoration helper (safe to call redundantly or from panic hook).
+/// Guaranteed restoration of standard Windows cursors (safe from anywhere including panic hook).
 fn restore_system_cursors() {
     if CURSOR_REPLACED.swap(false, Ordering::SeqCst) {
         unsafe {
@@ -111,6 +126,23 @@ struct CursorGuard;
 impl Drop for CursorGuard {
     fn drop(&mut self) {
         restore_system_cursors();
+    }
+}
+
+struct TimerPeriodGuard;
+impl TimerPeriodGuard {
+    fn new() -> Self {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
     }
 }
 
@@ -134,7 +166,7 @@ impl LayeredBuffer {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: size as i32,
-                    biHeight: -(size as i32), // top-down DIB
+                    biHeight: -(size as i32), // top-down 32-bit DIB
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -160,10 +192,9 @@ impl LayeredBuffer {
 
     fn blit_pixmap_to_dib(&mut self) {
         let src = self.pixmap.data();
-        let len = src.len();
         unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.bits, len);
-            // tiny-skia stores premultiplied RGBA; Win32 UpdateLayeredWindow expects premultiplied BGRA
+            let dst = std::slice::from_raw_parts_mut(self.bits, src.len());
+            // Premultiplied RGBA -> premultiplied BGRA
             for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
                 d[0] = s[2];
                 d[1] = s[1];
@@ -219,7 +250,6 @@ impl VolumeWatcher {
         }
     }
 
-    /// Returns true if master volume or mute state changed since last check.
     fn poll_changed(&mut self) -> bool {
         self.recheck_ticks = self.recheck_ticks.wrapping_add(1);
         if self.endpoint.is_none() || self.recheck_ticks % 40 == 0 {
@@ -253,16 +283,18 @@ struct WinApp {
     buffer: LayeredBuffer,
     tray_icon: HICON,
     dot_cursor_template: Option<HICON>,
+    hidden_cursor_template: Option<HICON>,
     h_wait: HCURSOR,
     h_appstarting: HCURSOR,
     volume: VolumeWatcher,
-    last_frame: Instant,
     frame_counter: u64,
     dpi_scale: f32,
     system_busy: bool,
     paused: bool,
     hidden_by_fullscreen: bool,
     visible: bool,
+    show_bones: bool,
+    last_mode_applied: CursorMode,
 }
 
 impl WinApp {
@@ -270,11 +302,13 @@ impl WinApp {
         let (sx, sy) = query_cursor_pos();
         let dpi_scale = query_dpi_scale_at(sx as i32, sy as i32);
         let total_scale = (config.scale * dpi_scale).clamp(0.5, 4.0);
-        let px_size = (CANVAS_LOGICAL * total_scale).round().max(64.0) as u32;
+        // Add +2px headroom so subpixel fractional translation never clips canvas edges
+        let px_size = (CANVAS_LOGICAL * total_scale).ceil().max(64.0) as u32 + 2;
 
         let buffer = LayeredBuffer::new(px_size)?;
-        let tray_icon = create_hicon_from_pixmap(&render_tray_icon(config.coat, 32), true, 0, 0)?;
+        let tray_icon = create_hicon_from_pixmap(&render_tray_icon(32), true, 0, 0)?;
         let dot_cursor_template = create_dot_cursor().ok();
+        let hidden_cursor_template = create_hidden_cursor().ok();
 
         let (h_wait, h_appstarting) = unsafe {
             (
@@ -283,7 +317,7 @@ impl WinApp {
             )
         };
 
-        let app = Self {
+        let mut app = Self {
             hwnd,
             config,
             cat: CatState::new(sx, sy),
@@ -291,16 +325,18 @@ impl WinApp {
             buffer,
             tray_icon,
             dot_cursor_template,
+            hidden_cursor_template,
             h_wait,
             h_appstarting,
             volume: VolumeWatcher::new(),
-            last_frame: Instant::now(),
             frame_counter: 0,
             dpi_scale,
             system_busy: false,
             paused: false,
             hidden_by_fullscreen: false,
             visible: true,
+            show_bones: false,
+            last_mode_applied: CursorMode::Follow,
         };
 
         app.add_tray_icon();
@@ -313,7 +349,7 @@ impl WinApp {
     }
 
     fn ensure_buffer_size(&mut self) {
-        let want = (CANVAS_LOGICAL * self.total_scale()).round().max(64.0) as u32;
+        let want = (CANVAS_LOGICAL * self.total_scale()).ceil().max(64.0) as u32 + 2;
         if self.buffer.size != want {
             if let Ok(new_buf) = LayeredBuffer::new(want) {
                 self.buffer = new_buf;
@@ -328,18 +364,6 @@ impl WinApp {
         }
     }
 
-    fn update_tray_icon(&mut self) {
-        if let Ok(new_icon) = create_hicon_from_pixmap(&render_tray_icon(self.config.coat, 32), true, 0, 0) {
-            let old = self.tray_icon;
-            self.tray_icon = new_icon;
-            let mut nid = make_tray_nid(self.hwnd, self.tray_icon);
-            unsafe {
-                let _ = Shell_NotifyIconW(NIM_MODIFY, &mut nid);
-                let _ = DestroyIcon(old);
-            }
-        }
-    }
-
     fn remove_tray_icon(&self) {
         let mut nid = make_tray_nid(self.hwnd, self.tray_icon);
         unsafe {
@@ -347,26 +371,39 @@ impl WinApp {
         }
     }
 
-    fn sync_cursor_replacement(&self) {
-        let should_replace =
-            self.config.cursor_mode == CursorMode::ReplaceDot && !self.paused && !self.hidden_by_fullscreen;
-        if should_replace {
-            if !CURSOR_REPLACED.load(Ordering::SeqCst) {
-                if let Some(template) = self.dot_cursor_template {
-                    unsafe {
-                        // SetSystemCursor consumes/destroys the passed HCURSOR, so always pass copies!
-                        if let Ok(c1) = CopyIcon(template) {
-                            let _ = SetSystemCursor(HCURSOR(c1.0), OCR_NORMAL);
-                        }
-                        if let Ok(c2) = CopyIcon(template) {
-                            let _ = SetSystemCursor(HCURSOR(c2.0), OCR_HAND);
-                        }
-                        CURSOR_REPLACED.store(true, Ordering::SeqCst);
+    fn sync_cursor_replacement(&mut self) {
+        let active = !self.paused && !self.hidden_by_fullscreen;
+        let desired_mode = if active {
+            self.config.cursor_mode
+        } else {
+            CursorMode::Follow
+        };
+
+        if desired_mode == CursorMode::Follow {
+            restore_system_cursors();
+            self.last_mode_applied = CursorMode::Follow;
+            return;
+        }
+
+        // Reapply if not currently replaced OR if user switched between ReplaceDot <-> HideCursor
+        if !CURSOR_REPLACED.load(Ordering::SeqCst) || self.last_mode_applied != desired_mode {
+            let template = match desired_mode {
+                CursorMode::ReplaceDot => self.dot_cursor_template,
+                CursorMode::HideCursor => self.hidden_cursor_template,
+                CursorMode::Follow => None,
+            };
+            if let Some(tpl) = template {
+                unsafe {
+                    if let Ok(c1) = CopyIcon(tpl) {
+                        let _ = SetSystemCursor(HCURSOR(c1.0), OCR_NORMAL);
                     }
+                    if let Ok(c2) = CopyIcon(tpl) {
+                        let _ = SetSystemCursor(HCURSOR(c2.0), OCR_HAND);
+                    }
+                    CURSOR_REPLACED.store(true, Ordering::SeqCst);
+                    self.last_mode_applied = desired_mode;
                 }
             }
-        } else {
-            restore_system_cursors();
         }
     }
 
@@ -381,14 +418,35 @@ impl WinApp {
         self.sync_cursor_replacement();
     }
 
-    fn on_tick(&mut self) {
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.05);
-        self.last_frame = now;
+    fn process_queued_mouse_events(&mut self) {
+        let events: Vec<RawMouseEvent> = if let Ok(mut q) = MOUSE_QUEUE.lock() {
+            if q.is_empty() {
+                return;
+            }
+            q.drain(..).collect()
+        } else {
+            return;
+        };
+
+        if self.paused || self.hidden_by_fullscreen {
+            return;
+        }
+        let scale = self.total_scale();
+        for ev in events {
+            match ev {
+                RawMouseEvent::LeftDown => self.cat.on_left_down(scale),
+                RawMouseEvent::LeftUp => self.cat.on_left_up(),
+                RawMouseEvent::RightDown => self.cat.on_right_down(scale),
+                RawMouseEvent::MiddleDown => self.cat.on_middle_down(scale),
+                RawMouseEvent::Wheel(d) => self.cat.on_wheel(d),
+            }
+        }
+    }
+
+    fn on_tick(&mut self, dt: f32) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        // Poll fullscreen games every ~30 frames (~0.5s)
-        if self.frame_counter % 30 == 0 {
+        if self.frame_counter % 45 == 0 {
             let fs = self.config.pause_in_fullscreen && is_fullscreen_app_active();
             if fs != self.hidden_by_fullscreen {
                 self.hidden_by_fullscreen = fs;
@@ -403,8 +461,7 @@ impl WinApp {
 
         let (cx, cy) = query_cursor_pos();
 
-        // Update monitor DPI every ~15 frames
-        if self.frame_counter % 15 == 0 {
+        if self.frame_counter % 20 == 0 {
             let new_dpi = query_dpi_scale_at(cx as i32, cy as i32);
             if (new_dpi - self.dpi_scale).abs() > 0.01 {
                 self.dpi_scale = new_dpi;
@@ -412,13 +469,11 @@ impl WinApp {
             }
         }
 
-        // Poll busy/loading cursor every ~6 frames (~100ms)
-        if self.frame_counter % 6 == 0 {
+        if self.frame_counter % 8 == 0 {
             self.system_busy = is_system_cursor_busy(self.h_wait, self.h_appstarting);
         }
 
-        // Poll Core Audio system volume change every ~7 frames (~120ms)
-        if self.frame_counter % 7 == 0 && self.volume.poll_changed() {
+        if self.frame_counter % 9 == 0 && self.volume.poll_changed() {
             self.cat.trigger_meow();
         }
 
@@ -436,18 +491,25 @@ impl WinApp {
             self.play_sound(snd);
         }
 
-        // Render frame into tiny-skia pixmap -> swizzle into DIB -> UpdateLayeredWindow
+        // True subpixel positioning: floor window coordinate + fractional pixel offset inside canvas!
+        let exact_x = self.cat.x - ANCHOR_X * total_scale;
+        let exact_y = self.cat.y - ANCHOR_Y * total_scale;
+        let win_x = exact_x.floor() as i32;
+        let win_y = exact_y.floor() as i32;
+        let sub_x = (exact_x - win_x as f32).clamp(0.0, 1.0);
+        let sub_y = (exact_y - win_y as f32).clamp(0.0, 1.0);
+
         render_cat(
             &mut self.buffer.pixmap,
             &self.cat,
-            self.config.coat,
             total_scale,
+            sub_x,
+            sub_y,
             self.config.click_ripple,
+            self.show_bones,
         );
         self.buffer.blit_pixmap_to_dib();
 
-        let win_x = (self.cat.x - ANCHOR_X * total_scale).round() as i32;
-        let win_y = (self.cat.y - ANCHOR_Y * total_scale).round() as i32;
         let pt_dst = POINT { x: win_x, y: win_y };
         let pt_src = POINT { x: 0, y: 0 };
         let size = SIZE {
@@ -474,8 +536,8 @@ impl WinApp {
                 ULW_ALPHA,
             );
 
-            // Periodically re-assert topmost so newly opened regular windows / taskbar don't cover the cat
-            if self.frame_counter % 90 == 0 {
+            // Periodically re-assert topmost gently (avoid fighting while sleeping)
+            if self.frame_counter % 120 == 0 && self.cat.anim != CatAnim::Sleep {
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -507,64 +569,45 @@ impl WinApp {
         }
     }
 
-    fn on_raw_input(&mut self, lparam: LPARAM) {
-        if self.paused || self.hidden_by_fullscreen {
-            return;
-        }
-        unsafe {
-            let mut raw: RAWINPUT = zeroed();
-            let mut size = size_of::<RAWINPUT>() as u32;
-            let got = GetRawInputData(
-                HRAWINPUT(lparam.0 as *mut _),
-                RID_INPUT,
-                Some(&mut raw as *mut _ as *mut _),
-                &mut size,
-                size_of::<RAWINPUTHEADER>() as u32,
-            );
-            if got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
-                return;
-            }
-            let mouse = raw.data.mouse;
-            let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
-            let total_scale = self.total_scale();
-
-            if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
-                self.cat.on_left_down(total_scale);
-            }
-            if (flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
-                self.cat.on_left_up();
-            }
-            if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
-                self.cat.on_right_down(total_scale);
-            }
-            if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
-                self.cat.on_middle_down(total_scale);
-            }
-            if (flags & RI_MOUSE_WHEEL) != 0 {
-                let delta = mouse.Anonymous.Anonymous.usButtonData as i16;
-                self.cat.on_wheel(delta);
-            }
-        }
-    }
-
+    /// Runs completely outside `wnd_proc` with ZERO RefCell borrows held -> zero freeze/crash!
     fn show_tray_menu(&mut self) {
-        unsafe {
+        // Temporarily restore standard Windows arrow so clicking tray menu items is effortless
+        restore_system_cursors();
+        self.last_mode_applied = CursorMode::Follow;
+
+        let chosen_cmd = unsafe {
             let Ok(menu) = CreatePopupMenu() else {
+                self.sync_cursor_replacement();
                 return;
             };
-            let Ok(coat_menu) = CreatePopupMenu() else {
+            let Ok(mode_menu) = CreatePopupMenu() else {
                 let _ = DestroyMenu(menu);
+                self.sync_cursor_replacement();
                 return;
             };
-            for (idx, &coat) in Coat::ALL.iter().enumerate() {
-                let flags = MF_STRING | if self.config.coat == coat { MF_CHECKED } else { MF_UNCHECKED };
-                let label = to_wide(coat.label_zh());
-                let _ = AppendMenuW(coat_menu, flags, (CMD_COAT_BASE + idx as u32) as usize, PCWSTR(label.as_ptr()));
-            }
+            append_check(
+                mode_menu,
+                CMD_MODE_DOT,
+                "极简小黑点协同 (推荐)",
+                self.config.cursor_mode == CursorMode::ReplaceDot,
+            );
+            append_check(
+                mode_menu,
+                CMD_MODE_HIDE,
+                "纯小猫模式 (隐藏主箭头)",
+                self.config.cursor_mode == CursorMode::HideCursor,
+            );
+            append_check(
+                mode_menu,
+                CMD_MODE_FOLLOW,
+                "保留系统原箭头",
+                self.config.cursor_mode == CursorMode::Follow,
+            );
 
             let Ok(size_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(coat_menu);
+                let _ = DestroyMenu(mode_menu);
                 let _ = DestroyMenu(menu);
+                self.sync_cursor_replacement();
                 return;
             };
             let scales = [
@@ -574,44 +617,30 @@ impl WinApp {
                 (CMD_SCALE_175, 1.75f32, "超大 (1.75x)"),
             ];
             for (id, s, label) in scales {
-                let checked = (self.config.scale - s).abs() < 0.08;
-                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-                let w = to_wide(label);
-                let _ = AppendMenuW(size_menu, flags, id as usize, PCWSTR(w.as_ptr()));
+                append_check(size_menu, id, label, (self.config.scale - s).abs() < 0.08);
             }
 
-            let Ok(mode_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(size_menu);
-                let _ = DestroyMenu(coat_menu);
-                let _ = DestroyMenu(menu);
-                return;
-            };
-            let f_follow = MF_STRING | if self.config.cursor_mode == CursorMode::Follow { MF_CHECKED } else { MF_UNCHECKED };
-            let f_dot = MF_STRING | if self.config.cursor_mode == CursorMode::ReplaceDot { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(mode_menu, f_follow, CMD_MODE_FOLLOW as usize, PCWSTR(to_wide("贴身跟随 (保留系统箭头)").as_ptr()));
-            let _ = AppendMenuW(mode_menu, f_dot, CMD_MODE_DOT as usize, PCWSTR(to_wide("替身模式 (小圆点替代箭头)").as_ptr()));
-
             let Ok(test_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(mode_menu);
                 let _ = DestroyMenu(size_menu);
-                let _ = DestroyMenu(coat_menu);
+                let _ = DestroyMenu(mode_menu);
                 let _ = DestroyMenu(menu);
+                self.sync_cursor_replacement();
                 return;
             };
             let _ = AppendMenuW(test_menu, MF_STRING, CMD_TEST_MEOW as usize, PCWSTR(to_wide("喵一声! (Meow)").as_ptr()));
+            let _ = AppendMenuW(test_menu, MF_STRING, CMD_TEST_STRETCH as usize, PCWSTR(to_wide("伸懒腰 (Stretch)").as_ptr()));
             let _ = AppendMenuW(test_menu, MF_STRING, CMD_TEST_DIZZY as usize, PCWSTR(to_wide("转圈摔倒! (Dizzy)").as_ptr()));
             let _ = AppendMenuW(test_menu, MF_STRING, CMD_TEST_SLEEP as usize, PCWSTR(to_wide("打盹睡觉 (Sleep)").as_ptr()));
 
-            // Assemble root tray menu
-            let _ = AppendMenuW(menu, MF_POPUP, coat_menu.0 as usize, PCWSTR(to_wide("切换猫咪 (Coat)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, size_menu.0 as usize, PCWSTR(to_wide("调整大小 (Size)").as_ptr()));
-            let _ = AppendMenuW(menu, MF_POPUP, mode_menu.0 as usize, PCWSTR(to_wide("指针模式 (Mode)").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, mode_menu.0 as usize, PCWSTR(to_wide("鼠标指针配合").as_ptr()));
+            let _ = AppendMenuW(menu, MF_POPUP, size_menu.0 as usize, PCWSTR(to_wide("调整大小").as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append_check(menu, CMD_TOGGLE_RIPPLE, "点击波纹特效", self.config.click_ripple);
             append_check(menu, CMD_TOGGLE_SOUND, "喵叫与音效", self.config.sound_enabled);
             append_check(menu, CMD_TOGGLE_FULLSCREEN, "全屏游戏自动隐藏", self.config.pause_in_fullscreen);
-            let _ = AppendMenuW(menu, MF_POPUP, test_menu.0 as usize, PCWSTR(to_wide("互动彩蛋预览").as_ptr()));
+            append_check(menu, CMD_TOGGLE_BONES, "显示 3D 骨架 (Show Bones)", self.show_bones);
+            let _ = AppendMenuW(menu, MF_POPUP, test_menu.0 as usize, PCWSTR(to_wide("互动彩蛋测试").as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             append_check(menu, CMD_TOGGLE_AUTOSTART, "开机自启动", is_autostart_enabled());
@@ -640,33 +669,43 @@ impl WinApp {
             let _ = DestroyMenu(menu);
 
             if cmd.as_bool() {
-                self.handle_menu_command(cmd.0 as u32);
+                Some(cmd.0 as u32)
+            } else {
+                None
             }
+        };
+
+        // Drain any mouse clicks produced while clicking the popup menu so the cat doesn't misfire
+        if let Ok(mut q) = MOUSE_QUEUE.lock() {
+            q.clear();
+        }
+
+        if let Some(cmd) = chosen_cmd {
+            self.handle_menu_command(cmd);
+        }
+        // Re-sync cursor mode after menu closes
+        if !SHOULD_QUIT.load(Ordering::SeqCst) {
+            self.sync_cursor_replacement();
         }
     }
 
     fn handle_menu_command(&mut self, cmd: u32) {
-        if cmd >= CMD_COAT_BASE && cmd < CMD_COAT_BASE + Coat::ALL.len() as u32 {
-            let idx = (cmd - CMD_COAT_BASE) as usize;
-            self.config.coat = Coat::ALL[idx];
-            self.config.save();
-            self.update_tray_icon();
-            return;
-        }
         match cmd {
             CMD_SCALE_075 => self.set_scale(0.75),
             CMD_SCALE_100 => self.set_scale(1.0),
             CMD_SCALE_135 => self.set_scale(1.35),
             CMD_SCALE_175 => self.set_scale(1.75),
-            CMD_MODE_FOLLOW => {
-                self.config.cursor_mode = CursorMode::Follow;
-                self.config.save();
-                self.sync_cursor_replacement();
-            }
             CMD_MODE_DOT => {
                 self.config.cursor_mode = CursorMode::ReplaceDot;
                 self.config.save();
-                self.sync_cursor_replacement();
+            }
+            CMD_MODE_HIDE => {
+                self.config.cursor_mode = CursorMode::HideCursor;
+                self.config.save();
+            }
+            CMD_MODE_FOLLOW => {
+                self.config.cursor_mode = CursorMode::Follow;
+                self.config.save();
             }
             CMD_TOGGLE_RIPPLE => {
                 self.config.click_ripple = !self.config.click_ripple;
@@ -680,9 +719,11 @@ impl WinApp {
                 self.config.pause_in_fullscreen = !self.config.pause_in_fullscreen;
                 self.config.save();
             }
+            CMD_TOGGLE_BONES => {
+                self.show_bones = !self.show_bones;
+            }
             CMD_TOGGLE_AUTOSTART => {
-                let enable = !is_autostart_enabled();
-                set_autostart(enable);
+                set_autostart(!is_autostart_enabled());
             }
             CMD_TEST_MEOW => {
                 self.paused = false;
@@ -690,6 +731,10 @@ impl WinApp {
                 if let Some(snd) = self.cat.pending_sound.take() {
                     self.play_sound(snd);
                 }
+            }
+            CMD_TEST_STRETCH => {
+                self.paused = false;
+                self.cat.trigger_stretch();
             }
             CMD_TEST_DIZZY => {
                 self.paused = false;
@@ -706,9 +751,12 @@ impl WinApp {
                 self.paused = !self.paused;
                 self.set_visibility(!self.paused && !self.hidden_by_fullscreen);
             }
-            CMD_QUIT => unsafe {
-                let _ = DestroyWindow(self.hwnd);
-            },
+            CMD_QUIT => {
+                SHOULD_QUIT.store(true, Ordering::SeqCst);
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
             _ => {}
         }
     }
@@ -729,18 +777,21 @@ impl Drop for WinApp {
             if let Some(dot) = self.dot_cursor_template {
                 let _ = DestroyIcon(dot);
             }
+            if let Some(hid) = self.hidden_cursor_template {
+                let _ = DestroyIcon(hid);
+            }
         }
     }
 }
 
 pub fn run(config: AppConfig) -> Result<(), String> {
-    // Guarantee cursor restoration even if a panic ever occurs
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         restore_system_cursors();
         prev_hook(info);
     }));
     let _cursor_guard = CursorGuard;
+    let _timer_guard = TimerPeriodGuard::new();
 
     unsafe {
         // Single-instance check
@@ -781,8 +832,8 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             WS_POPUP,
             0,
             0,
-            160,
-            160,
+            162,
+            162,
             None,
             None,
             hinstance,
@@ -790,92 +841,159 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         )
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
-        let app = WinApp::new(hwnd, config)?;
-        APP.with(|cell| {
-            *cell.borrow_mut() = Some(app);
-        });
+        let mut app = WinApp::new(hwnd, config)?;
 
-        // Register global Raw Input mouse listener (no WH_MOUSE_LL hook required!)
+        // Global Raw Input mouse listener (no WH_MOUSE_LL hook!)
         let rid = RAWINPUTDEVICE {
-            usUsagePage: 0x01, // Generic Desktop Controls
-            usUsage: 0x02,     // Mouse
+            usUsagePage: 0x01,
+            usUsage: 0x02,
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
         let _ = RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32);
 
-        // Emergency / convenience global pause shortcut: Ctrl+Alt+P
+        // Global pause/restore hotkey: Ctrl+Alt+P
         let _ = RegisterHotKey(hwnd, HOTKEY_PAUSE, MOD_CONTROL | MOD_ALT, b'P' as u32);
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetTimer(hwnd, TIMER_FRAME, 16, None); // ~60 FPS
 
+        // Match display refresh rate (60..=120 Hz) for ultra-smooth zero-jitter animation!
+        let target_fps = query_display_refresh_hz().clamp(60, 120);
+        let active_frame_dur = Duration::from_secs_f64(1.0 / target_fps as f64);
+        let sleep_frame_dur = Duration::from_secs_f64(1.0 / 30.0);
+
+        let mut last_tick = Instant::now();
+        let mut next_frame = Instant::now();
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+
+        'main_loop: loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    SHOULD_QUIT.store(true, Ordering::SeqCst);
+                    break 'main_loop;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            if SHOULD_QUIT.load(Ordering::SeqCst) {
+                break;
+            }
+
+            if PENDING_TOGGLE_PAUSE.swap(false, Ordering::SeqCst) {
+                app.paused = !app.paused;
+                app.set_visibility(!app.paused && !app.hidden_by_fullscreen);
+            }
+
+            if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst) {
+                app.show_tray_menu();
+                last_tick = Instant::now();
+                next_frame = last_tick;
+                if SHOULD_QUIT.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
+            app.process_queued_mouse_events();
+
+            let now = Instant::now();
+            if now >= next_frame {
+                let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.04);
+                last_tick = now;
+                app.on_tick(dt);
+
+                let frame_dur = if app.paused || app.hidden_by_fullscreen || app.cat.anim == CatAnim::Sleep {
+                    sleep_frame_dur
+                } else {
+                    active_frame_dur
+                };
+                next_frame += frame_dur;
+                if next_frame < now {
+                    next_frame = now + frame_dur;
+                }
+            } else {
+                let rem = next_frame - now;
+                if rem > Duration::from_millis(2) {
+                    std::thread::sleep(rem - Duration::from_millis(1));
+                } else {
+                    std::thread::yield_now();
+                }
+            }
         }
 
-        let _ = KillTimer(hwnd, TIMER_FRAME);
         let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);
-
-        APP.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
+        drop(app);
         restore_system_cursors();
         CoUninitialize();
     }
     Ok(())
 }
 
+/// Pure lock-free / queue-only WndProc: ZERO RefCell borrows, ZERO modal calls inside WndProc!
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER => {
-            if wparam.0 == TIMER_FRAME {
-                APP.with(|cell| {
-                    if let Some(ref mut app) = *cell.borrow_mut() {
-                        app.on_tick();
-                    }
-                });
-            }
-            LRESULT(0)
-        }
         WM_INPUT => {
-            APP.with(|cell| {
-                if let Some(ref mut app) = *cell.borrow_mut() {
-                    app.on_raw_input(lparam);
+            let mut raw: RAWINPUT = zeroed();
+            let mut size = size_of::<RAWINPUT>() as u32;
+            let got = GetRawInputData(
+                HRAWINPUT(lparam.0 as *mut _),
+                RID_INPUT,
+                Some(&mut raw as *mut _ as *mut _),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            );
+            if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
+                let mouse = raw.data.mouse;
+                let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
+                if let Ok(mut q) = MOUSE_QUEUE.lock() {
+                    if q.len() < 32 {
+                        if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 {
+                            q.push(RawMouseEvent::LeftDown);
+                        }
+                        if (flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
+                            q.push(RawMouseEvent::LeftUp);
+                        }
+                        if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
+                            q.push(RawMouseEvent::RightDown);
+                        }
+                        if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 {
+                            q.push(RawMouseEvent::MiddleDown);
+                        }
+                        if (flags & RI_MOUSE_WHEEL) != 0 {
+                            q.push(RawMouseEvent::Wheel(
+                                mouse.Anonymous.Anonymous.usButtonData as i16,
+                            ));
+                        }
+                    }
                 }
-            });
+            }
             LRESULT(0)
         }
         WM_TRAYICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                APP.with(|cell| {
-                    if let Some(ref mut app) = *cell.borrow_mut() {
-                        app.show_tray_menu();
-                    }
-                });
+                PENDING_TRAY_MENU.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_PAUSE {
-                APP.with(|cell| {
-                    if let Some(ref mut app) = *cell.borrow_mut() {
-                        app.paused = !app.paused;
-                        app.set_visibility(!app.paused && !app.hidden_by_fullscreen);
-                    }
-                });
+                PENDING_TOGGLE_PAUSE.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }
+        WM_QUERYENDSESSION => {
+            restore_system_cursors();
+            LRESULT(1)
+        }
         WM_ENDSESSION => {
             restore_system_cursors();
+            SHOULD_QUIT.store(true, Ordering::SeqCst);
             LRESULT(0)
         }
         WM_DESTROY => {
             restore_system_cursors();
+            SHOULD_QUIT.store(true, Ordering::SeqCst);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -919,6 +1037,19 @@ fn query_cursor_pos() -> (f32, f32) {
     (pt.x as f32, pt.y as f32)
 }
 
+fn query_display_refresh_hz() -> u32 {
+    unsafe {
+        let mut dm: DEVMODEW = zeroed();
+        dm.dmSize = size_of::<DEVMODEW>() as u16;
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dm).as_bool()
+            && dm.dmDisplayFrequency >= 30
+        {
+            return dm.dmDisplayFrequency;
+        }
+    }
+    60
+}
+
 fn query_dpi_scale_at(x: i32, y: i32) -> f32 {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
@@ -953,7 +1084,7 @@ fn is_fullscreen_app_active() -> bool {
     false
 }
 
-/// Creates a crisp 16x16 precision dot cursor (tiny dark core + white ring) for ReplaceDot mode.
+/// Crisp 16x16 precision dot cursor (tiny dark core + crisp white ring) for seamless cat cooperation!
 fn create_dot_cursor() -> Result<HICON, String> {
     let mut pm = Pixmap::new(16, 16).ok_or("pixmap failed")?;
     let cx = 8.0f32;
@@ -964,9 +1095,9 @@ fn create_dot_cursor() -> Result<HICON, String> {
             let dy = y as f32 + 0.5 - cy;
             let d = (dx * dx + dy * dy).sqrt();
             let col = if d <= 2.3 {
-                tiny_skia::Color::from_rgba8(24, 26, 34, 245)
+                tiny_skia::Color::from_rgba8(18, 20, 26, 250)
             } else if d <= 3.7 {
-                tiny_skia::Color::from_rgba8(255, 255, 255, 235)
+                tiny_skia::Color::from_rgba8(255, 255, 255, 240)
             } else {
                 continue;
             };
@@ -976,7 +1107,12 @@ fn create_dot_cursor() -> Result<HICON, String> {
     create_hicon_from_pixmap(&pm, false, 8, 8)
 }
 
-/// Converts a tiny-skia premultiplied RGBA Pixmap into a Win32 HICON / HCURSOR with full alpha.
+/// Fully transparent 16x16 cursor for HideCursor mode (cat-only visual like the web playground).
+fn create_hidden_cursor() -> Result<HICON, String> {
+    let pm = Pixmap::new(16, 16).ok_or("pixmap failed")?;
+    create_hicon_from_pixmap(&pm, false, 8, 8)
+}
+
 fn create_hicon_from_pixmap(
     pm: &Pixmap,
     is_icon: bool,
@@ -1006,7 +1142,6 @@ fn create_hicon_from_pixmap(
 
         let src = pm.data();
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, src.len());
-        // Convert premultiplied RGBA -> straight BGRA for ICONINFO alpha channel
         for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
             let a = s[3];
             if a == 0 {
@@ -1025,7 +1160,18 @@ fn create_hicon_from_pixmap(
             }
         }
 
-        let mask_bytes = vec![0u8; ((w + 7) / 8 * h) as usize];
+        // Standard Win32 AND mask: for transparent cursors (all alpha==0), AND mask must be 0xFF!
+        let mut mask_bytes = vec![0xFFu8; ((w + 7) / 8 * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let alpha = src[((y * w + x) * 4 + 3) as usize];
+                if alpha > 0 {
+                    let byte_idx = (y * ((w + 7) / 8) + x / 8) as usize;
+                    let bit = 7 - (x % 8);
+                    mask_bytes[byte_idx] &= !(1u8 << bit);
+                }
+            }
+        }
         let hbm_mask = CreateBitmap(w as i32, h as i32, 1, 1, Some(mask_bytes.as_ptr() as *const _));
 
         let ii = ICONINFO {

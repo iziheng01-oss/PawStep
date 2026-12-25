@@ -2,81 +2,35 @@ use std::fs;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coat {
-    Black,
-    Orange,
-    Calico,
-    Tuxedo,
-    White,
-}
-
-impl Coat {
-    pub const ALL: [Coat; 5] = [
-        Coat::Black,
-        Coat::Orange,
-        Coat::Calico,
-        Coat::Tuxedo,
-        Coat::White,
-    ];
-
-    pub fn id(self) -> &'static str {
-        match self {
-            Coat::Black => "black",
-            Coat::Orange => "orange",
-            Coat::Calico => "calico",
-            Coat::Tuxedo => "tuxedo",
-            Coat::White => "white",
-        }
-    }
-
-    pub fn from_id(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "orange" => Coat::Orange,
-            "calico" => Coat::Calico,
-            "tuxedo" => Coat::Tuxedo,
-            "white" => Coat::White,
-            _ => Coat::Black,
-        }
-    }
-
-    pub fn label_zh(self) -> &'static str {
-        match self {
-            Coat::Black => "黑猫 (Black)",
-            Coat::Orange => "橘猫 (Orange Tabby)",
-            Coat::Calico => "三花猫 (Calico)",
-            Coat::Tuxedo => "奶牛猫 (Tuxedo)",
-            Coat::White => "白猫 (White)",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorMode {
-    /// Keep the standard Windows cursor visible and have the cat walk beside & swat clicks.
-    Follow,
-    /// Swap standard Windows cursor to a tiny precision dot so the cat acts as your cursor.
+    /// Swap arrow/hand to a tiny precision dot (default: clean cooperation with cat).
     ReplaceDot,
+    /// Hide arrow/hand completely so only the cat is visible (like the web playground).
+    HideCursor,
+    /// Keep the full standard Windows cursor visible and have the cat chase beside it.
+    Follow,
 }
 
 impl CursorMode {
     pub fn id(self) -> &'static str {
         match self {
-            CursorMode::Follow => "follow",
             CursorMode::ReplaceDot => "replace_dot",
+            CursorMode::HideCursor => "hide_cursor",
+            CursorMode::Follow => "follow",
         }
     }
 
     pub fn from_id(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "replace_dot" | "replace" | "dot" => CursorMode::ReplaceDot,
-            _ => CursorMode::Follow,
+            "hide_cursor" | "hide" | "hidden" => CursorMode::HideCursor,
+            "follow" | "keep" => CursorMode::Follow,
+            _ => CursorMode::ReplaceDot,
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
-    pub coat: Coat,
     pub scale: f32,
     pub cursor_mode: CursorMode,
     pub click_ripple: bool,
@@ -87,9 +41,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            coat: Coat::Black,
             scale: 1.0,
-            cursor_mode: CursorMode::Follow,
+            cursor_mode: CursorMode::ReplaceDot,
             click_ripple: true,
             sound_enabled: true,
             pause_in_fullscreen: true,
@@ -130,7 +83,6 @@ impl AppConfig {
                 let k = k.trim();
                 let v = v.trim();
                 match k {
-                    "coat" => cfg.coat = Coat::from_id(v),
                     "scale" => {
                         if let Ok(s) = v.parse::<f32>() {
                             cfg.scale = s.clamp(0.5, 2.5);
@@ -155,8 +107,7 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "# Cat Cursor configuration\ncoat={}\nscale={:.2}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
-            self.coat.id(),
+            "# Cat Cursor v0.2 configuration\nscale={:.2}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
             self.scale,
             self.cursor_mode.id(),
             self.click_ripple,

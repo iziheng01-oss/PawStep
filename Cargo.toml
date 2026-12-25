@@ -1,8 +1,8 @@
 [package]
 name = "cat-cursor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Lightweight native Rust desktop cat cursor companion for Windows"
+description = "Lightweight native Rust 3D-rigged black cat cursor companion for Windows"
 license = "MIT"
 
 [dependencies]
@@ -13,6 +13,7 @@ version = "0.58"
 features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Security",

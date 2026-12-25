@@ -1,58 +1,49 @@
-# Cat Cursor (Rust / Windows)
+# Cat Cursor v0.2.0 (Rust / Windows)
 
-极轻量纯原生 Rust 编写的 Windows 桌面小猫光标伴侣：单文件 **878 KB** `.exe`、无运行时/DLL 依赖、透明置顶且完全鼠标穿透，不遮挡点击图标或窗口。
+极轻量纯原生 Rust + 3D 投影骨骼驱动的 Windows 桌面黑猫光标伴侣：单文件 **~875 KB** `.exe`、无外部 DLL / 运行时依赖、自动适配 60~120Hz 高刷屏与亚像素平滑渲染、透明置顶且完全鼠标穿透。
 
-![Cat Cursor 预览](docs/preview_sheet.png)
+![Cat Cursor v0.2 黑猫 8 方向与全动作预览](docs/preview_sheet.png)
 
 ## 直接下载体验（Windows 64 位）
 
-- 👉 **[一键下载 `cat-cursor.exe`（878 KB）](https://github.com/misakayyds/cat-cursor/raw/main/dist/cat-cursor.exe)**
+- 👉 **[一键下载 `cat-cursor.exe`（v0.2.0, ~875 KB）](https://github.com/misakayyds/cat-cursor/raw/main/dist/cat-cursor.exe)**
 - 首次运行未签名 `.exe` 若弹出 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
 
-## 功能特性
+## v0.2.0 重点升级
 
-- **8 方向追随 & 流畅状态机**：慢走（Walk）、快跑（Run）、停下坐姿（Sit）、蜷缩睡觉冒 `Zzz`（Sleep）、醒来伸懒腰（WakeUp），眼神实时追踪光标并自然眨眼。
-- **鼠标交互联动**：
-  - 左键 / 右键 / 中键：小猫向点击位置拍爪（左爪 / 右爪 / 双爪），并附带点击波纹（可开关），真实点击直接穿透到下方的桌面图标与文件。
-  - 左键按住拖动：进入拖拽姿态。
-  - 鼠标滚轮：缩成毛球按滚动方向打滚（Roll）。
-  - 轻轻左右晃鼠标：开心眯眼呼噜并冒爱心（Purr）。
-  - 剧烈晃鼠标：四脚朝天晕倒并头顶转星星（Dizzy）。
-- **Windows 系统联动**：
-  - 调节系统音量 / 静音时自动张嘴喵叫并弹出 `MEOW!` 气泡 + 柔和合成喵声（基于 Windows Core Audio）。
-  - 系统忙碌/加载指针时头顶出现旋转加载圈（基于 `GetCursorInfo`）。
-  - 全屏游戏自动隐藏/暂停（基于 `SHQueryUserNotificationState`）。
-  - 完整多显示器 + 混合 DPI 缩放适配（Per-Monitor DPI Awareness v2）。
-  - 使用 Raw Input (`RIDEV_INPUTSINK`) 监听全局鼠标，无需安装全局低级钩子。
-- **5 种猫咪皮肤**：黑猫、橘猫、三花猫、奶牛猫、白猫，系统托盘图标同步变色。
-- **双指针模式**：
-  - **贴身跟随模式（默认）**：保留 Windows 原生鼠标指针，小猫跟在旁边拍爪，点击精准零干扰。
-  - **替身模式（可选）**：将普通箭头与手形指针替换为极简小圆点；退出、暂停或异常崩溃时均强制恢复系统默认指针。
+- **3D 投影猫科骨骼 + 动作混合（先专注把黑猫做到极致）**：
+  - 5 节柔顺脊柱 + 4 条带猫科肘/膝/踝折角的解析两段式 IK 腿 + 10 节带转向惯性甩动的弹簧物理尾巴。
+  - 所有动作切换均采用连续骨架姿态插值混合（Pose Blending），彻底消除生硬跳帧。
+  - 真 3D 表面投影的镂空琥珀金圆环眼：侧脸自然呈贴边椭圆单眼、转正无缝渐变为对称圆环双眼、背身自动遮挡。
+  - 托盘菜单内置 `显示 3D 骨架 (Show Bones)` 彩蛋开关。
+- **零抖动高刷平滑引擎**：
+  - 移除低精度抖动的 `WM_TIMER`，改用 `timeBeginPeriod(1)` + `PeekMessageW` 高精度帧控（自动匹配显示器刷新率 60~120 FPS）。
+  - **亚像素渲染偏移**（窗口整数坐标 `floor` + 画布内小数位移 `sub_x/sub_y`），慢速移动彻底消除 1px 阶梯抖动。
+  - 临界阻尼弹簧追随 + 迟滞状态切换，沿着靠近方向自然停在指针热点旁，无水平翻转抽搐。
+- **与主鼠标指针无缝配合**：
+  - **极简小黑点协同模式（默认）**：将普通箭头与手形指针替换为极小的带白边精准黑点，小猫紧贴黑点行走并在点击时将爪子拍到热点上（保留输入文本竖线和窗口缩放箭头）。
+  - **纯小猫模式（隐藏主箭头）** / **保留系统原箭头**：托盘菜单一键切换。
+  - 打开托盘菜单、按 `Ctrl+Alt+P` 暂停、全屏游戏、正常退出、关机注销或异常崩溃时，均强制调用 `SPI_SETCURSORS` 还原系统默认指针。
+- **修复托盘点击卡死闪退**：重构为无 `RefCell` 重入的锁自由事件队列 + 主循环弹窗，左/右键点击系统托盘图标稳定流畅。
 
 ## 使用方法
 
-1. 双击运行 `cat-cursor.exe`（无命令行黑框，自动常驻系统托盘）。
-2. 左键或右键点击右下角托盘里的猫头图标，即可切换皮肤、大小、指针模式、音效、开机自启或测试互动彩蛋。
-3. 全局快捷键 **`Ctrl + Alt + P`** 一键暂停 / 恢复小猫。
+1. 双击运行 `cat-cursor.exe`（无命令行黑框，自动常驻右下角系统托盘）。
+2. 左键或右键点击托盘里的黑猫图标，可切换指针配合模式、调整大小、开关波纹/音效/3D骨架、开机自启或测试动作。
+3. 全局快捷键 **`Ctrl + Alt + P`** 一键暂停 / 恢复（暂停时立即还原系统默认指针）。
 4. 配置文件自动保存在 `%APPDATA%\cat-cursor\config.ini`。
 
 ## 自行编译
 
-### Windows 原生编译（MSVC 或 GNU）
 ```bash
+# Windows 原生编译
 cargo build --release
-# 产物：target/release/cat-cursor.exe
-```
 
-### Linux 交叉编译 Windows 版本
-```bash
+# Linux 交叉编译 Windows 64 位版本
 rustup target add x86_64-pc-windows-gnu
 sudo apt-get install mingw-w64
 cargo build --release --target x86_64-pc-windows-gnu
-# 产物：target/x86_64-pc-windows-gnu/release/cat-cursor.exe
-```
 
-### 渲染静态预览图（跨平台）
-```bash
+# 渲染 8 方向与全动作预览图
 cargo run -- --preview preview_sheet.png
 ```

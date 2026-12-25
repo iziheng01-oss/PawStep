@@ -97,7 +97,7 @@ fn synth_purr_wav() -> Vec<u8> {
     for i in 0..n {
         let t = i as f32 / sr as f32;
         let u = t / dur;
-        let env = (u * std::f32::consts::PI).sin().powf(0.8);
+        let env = (u * std::f32::consts::PI).sin().max(0.0).powf(0.8);
         let pulse = 0.5 + 0.5 * (TAU * 25.0 * t).sin();
         let carrier = (TAU * 135.0 * t).sin() + 0.45 * (TAU * 270.0 * t).sin();
         samples.push(carrier * pulse * env * 0.14);
