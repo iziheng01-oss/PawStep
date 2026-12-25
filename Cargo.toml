@@ -1,6 +1,6 @@
 [package]
 name = "cat-cursor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Lightweight native Rust 3D-rigged black cat cursor companion for Windows"
 license = "MIT"
