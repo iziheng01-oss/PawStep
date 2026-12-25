@@ -1,6 +1,13 @@
 # Cat Cursor (Rust / Windows)
 
-极轻量纯原生 Rust 编写的 Windows 桌面小猫光标伴侣：单文件 `.exe`、无运行时依赖、透明置顶且完全鼠标穿透，不遮挡点击图标或窗口。
+极轻量纯原生 Rust 编写的 Windows 桌面小猫光标伴侣：单文件 **878 KB** `.exe`、无运行时/DLL 依赖、透明置顶且完全鼠标穿透，不遮挡点击图标或窗口。
+
+![Cat Cursor 预览](docs/preview_sheet.png)
+
+## 直接下载体验（Windows 64 位）
+
+- 👉 **[一键下载 `cat-cursor.exe`（878 KB）](https://github.com/misakayyds/cat-cursor/raw/main/dist/cat-cursor.exe)**
+- 首次运行未签名 `.exe` 若弹出 Windows SmartScreen 提示，点击「更多信息 → 仍要运行」即可。
 
 ## 功能特性
 
@@ -24,7 +31,7 @@
 
 ## 使用方法
 
-1. 直接双击运行 `cat-cursor.exe`（无命令行黑框，自动常驻系统托盘）。
+1. 双击运行 `cat-cursor.exe`（无命令行黑框，自动常驻系统托盘）。
 2. 左键或右键点击右下角托盘里的猫头图标，即可切换皮肤、大小、指针模式、音效、开机自启或测试互动彩蛋。
 3. 全局快捷键 **`Ctrl + Alt + P`** 一键暂停 / 恢复小猫。
 4. 配置文件自动保存在 `%APPDATA%\cat-cursor\config.ini`。
