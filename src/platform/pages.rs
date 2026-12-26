@@ -196,11 +196,27 @@ pub(super) fn draw(
             16,
             600,
         );
+        let is_pet = a.config.work_mode == WorkMode::Pet;
+        boxy!(116, 64, 92, 28, if is_pet { 244 } else { 48 });
         text(
-            207,
+            132,
+            78,
+            if is_pet { "自由桌宠" } else { "鼠标跟随" },
+            if is_pet { 15 } else { 242 },
+            13,
+            600,
+        );
+        text(
+            218,
             78,
             if d.off {
-                "休息时不响应鼠标"
+                "休息中静音"
+            } else if is_pet {
+                if a.config.pet_lively {
+                    "活泼桌宠"
+                } else {
+                    "慵懒桌宠"
+                }
             } else if a.config.lazy {
                 "慵懒跟随"
             } else {
@@ -392,23 +408,23 @@ pub(super) fn draw(
             13,
             500,
         );
-        boxy!(12, 216, 336, 239, 29);
-        text(25, 239, "全局快捷键", 240, 15, 600);
+        boxy!(12, 212, 336, 250, 29);
+        text(25, 232, "全局快捷键", 240, 15, 600);
         for i in 0..duty::DEFAULT.len() {
-            let y = 278 + i as i32 * 44;
+            let y = 266 + i as i32 * 36;
             text(
                 25,
                 y,
-                ["隐藏 / 显示", "暂停 / 营业", "灵敏 / 慵懒", "设置面板"][i],
+                ["隐藏 / 显示", "暂停 / 营业", "灵敏 / 性格", "设置面板", "跟随 / 桌宠"][i],
                 204,
                 14,
                 400,
             );
             boxy!(
                 121,
-                y - 17,
+                y - 14,
                 150,
-                34,
+                28,
                 if KEY.get() == i as i32 { 237 } else { 46 }
             );
             let val = if KEY.get() == i as i32 {
@@ -430,7 +446,7 @@ pub(super) fn draw(
         }
         text(
             25,
-            431,
+            444,
             if !d.capture_ok {
                 "系统未能设置截图排除"
             } else if d.note.is_empty() {
@@ -444,7 +460,7 @@ pub(super) fn draw(
         );
         text(
             25,
-            482,
+            486,
             concat!("PawStep  ·  ", env!("CARGO_PKG_VERSION")),
             166,
             13,
@@ -522,7 +538,8 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             return false;
         }
         match (x, y) {
-            (185..=332, 57..=97) if !a.duty.off => toggle_follow(a),
+            (114..=210, 57..=97) => a.toggle_work_mode(),
+            (212..=338, 57..=97) if !a.duty.off => toggle_follow(a),
             (23..=176, 101..=146) => a.toggle_duty(),
             (183..=336, 101..=146) => a.handle_menu_command(CMD_TOGGLE_PAUSE),
             (15..=110, 512..=550) => a.handle_menu_command(CMD_QUIT),
@@ -568,8 +585,8 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
                     (20..=140, 170..=202) if !a.duty.off && a.config.sound_enabled => {
                         a.audio.play_meow(1., 1.)
                     }
-                    (120..=340, 258..=429) => {
-                        let i = ((y - 256) / 44) as usize;
+                    (120..=340, 248..=428) => {
+                        let i = (((y - 248) / 36) as usize).min(duty::DEFAULT.len() - 1);
                         if x <= 272 {
                             KEY.set(i as i32);
                         } else if x >= 284 {
@@ -657,7 +674,13 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
 fn keys_match_control_actions() {
     assert_eq!(
         duty::DEFAULT.map(key_text),
-        ["Ctrl+Alt+P", "Ctrl+Alt+S", "Ctrl+Alt+L", "Ctrl+Alt+M"]
+        [
+            "Ctrl+Alt+P",
+            "Ctrl+Alt+S",
+            "Ctrl+Alt+L",
+            "Ctrl+Alt+M",
+            "Ctrl+Alt+D"
+        ]
     );
     assert_eq!(key_text(0), "未设置");
     assert_eq!(key_text(135), "F24");

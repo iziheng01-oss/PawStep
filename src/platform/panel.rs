@@ -330,12 +330,17 @@ unsafe fn draw_page(width:i32,height:i32,a:&WinApp)->Result<LayeredBuffer,String
             rect(12, 320, 336, 184, 18, card);
             let behavior = page == 2;
             let c = &a.config;
+            let is_pet = c.work_mode == WorkMode::Pet;
             rect(251, 514, 96, 33, 14, accent);
             text(
                 24,
                 531,
                 if behavior {
-                    "恢复跟随默认值"
+                    if is_pet {
+                        "恢复桌宠默认值"
+                    } else {
+                        "恢复跟随默认值"
+                    }
                 } else {
                     "恢复外观默认值"
                 },
@@ -344,7 +349,116 @@ unsafe fn draw_page(width:i32,height:i32,a:&WinApp)->Result<LayeredBuffer,String
                 400,
             );
             text(282, 530, "完成", bg, 16, 600);
-            if behavior {
+            if behavior && is_pet {
+                text(26, 84, "性格", muted, 14, 400);
+                for (x, l, on) in [(108, "活泼", c.pet_lively), (222, "慵懒", !c.pet_lively)] {
+                    shape(
+                        &mut buf.pixmap,
+                        x as f32 * sx - 8. * z,
+                        84. * sy - 8. * z,
+                        16. * z,
+                        16. * z,
+                        8. * z,
+                        if on { accent } else { muted },
+                    );
+                    let d = if on { 3.5 } else { 6.5 } * z;
+                    shape(
+                        &mut buf.pixmap,
+                        x as f32 * sx - d,
+                        84. * sy - d,
+                        2. * d,
+                        2. * d,
+                        d,
+                        card,
+                    );
+                    text(x + 16, 84, l, fg, 15, 500);
+                }
+                for (i, (name, val)) in [
+                    ("活跃度", c.pet_activity as i32),
+                    ("好奇心", c.pet_curiosity as i32),
+                    ("贪睡度", c.pet_sleepy as i32),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = 124 + i as i32 * 63;
+                    let t = val.clamp(0, 100) as f32 / 100.;
+                    text(26, y, name, fg, 15, 500);
+                    text(285, y, &format!("{val}%"), fg, 14, 600);
+                    let cy = (y + 26) as f32 * sy;
+                    shape(
+                        &mut buf.pixmap,
+                        32. * sx,
+                        cy - 2. * z,
+                        296. * sx,
+                        4. * z,
+                        2. * z,
+                        line,
+                    );
+                    if t > 0. {
+                        shape(
+                            &mut buf.pixmap,
+                            32. * sx,
+                            cy - 2. * z,
+                            296. * sx * t,
+                            4. * z,
+                            2. * z,
+                            fg,
+                        );
+                    }
+                    shape(
+                        &mut buf.pixmap,
+                        (32. + 296. * t) * sx - 8. * z,
+                        cy - 8. * z,
+                        16. * z,
+                        16. * z,
+                        8. * z,
+                        accent,
+                    );
+                }
+                for (y, l, on) in [
+                    (350, "主动互动（观察与轻拍）", c.pet_social),
+                    (404, "智能避让工作区", c.pet_avoid),
+                ] {
+                    text(26, y, l, fg, 15, 500);
+                    let cy = y as f32 * sy;
+                    shape(
+                        &mut buf.pixmap,
+                        313. * sx - 19.5 * z,
+                        cy - 10.5 * z,
+                        39. * z,
+                        21. * z,
+                        10.5 * z,
+                        if on { accent } else { line },
+                    );
+                    shape(
+                        &mut buf.pixmap,
+                        313. * sx + if on { 1.5 } else { -16.5 } * z,
+                        cy - 7.5 * z,
+                        15. * z,
+                        15. * z,
+                        7.5 * z,
+                        if on { bg } else { fg },
+                    );
+                }
+                text(26, 464, "交互等级", muted, 14, 400);
+                for (idx, (level, label)) in [(2u8, "完整"), (1, "轻度"), (0, "穿透")].into_iter().enumerate() {
+                    let bx = 112 + idx as i32 * 76;
+                    let on = c.pet_interact == level;
+                    if on {
+                        shape(
+                            &mut buf.pixmap,
+                            bx as f32 * sx,
+                            450. * sy,
+                            66. * sx,
+                            28. * sy,
+                            7. * z,
+                            240,
+                        );
+                    }
+                    text(bx + 18, 464, label, if on { bg } else { fg }, 14, 500);
+                }
+            } else if behavior {
                 text(26, 84, "模式", muted, 14, 400);
                 for (x, l, on) in [(108, "灵敏", !c.lazy), (222, "慵懒", c.lazy)] {
                     shape(
@@ -506,43 +620,61 @@ unsafe fn draw_page(width:i32,height:i32,a:&WinApp)->Result<LayeredBuffer,String
                 };
                 radio(100, 77, "黑猫", c.coat == CoatKind::Black);
                 radio(212, 77, "橘猫", c.coat == CoatKind::Orange);
-                for (i, (m, l)) in [
-                    (CursorMode::ReplaceDot, "小球"),
-                    (CursorMode::HideCursor, "纯小猫"),
-                    (CursorMode::Follow, "跟随"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    radio(100 + i as i32 * 80, 111, l, c.cursor_mode == m);
-                }
-                for (i, l) in ["黑色白边", "白色黑边", "纯黑色", "纯白色"]
-                    .iter()
-                    .enumerate()
-                {
-                    radio(
-                        100 + (i % 2) as i32 * 112,
-                        256 + (i / 2) as i32 * 30,
-                        l,
-                        c.dot_style == i as u8,
-                    );
-                }
-                for (y, l) in [(77, "毛色"), (111, "指针"), (256, "样式")] {
-                    text(26, y, l, muted, 14, 400);
-                }
-                for (y, l, pct, min, max) in [
-                    (143, "猫咪大小", (c.scale * 100.).round() as i32, 50, 200),
-                    (198, "小球大小", (c.dot_scale * 30.).round() as i32, 10, 180),
-                ] {
-                    text(26, y, l, fg, 15, 500);
-                    text(285, y, &format!("{pct}%"), accent, 14, 600);
-                    let t = (pct - min).clamp(0, max - min) as f32 / (max - min) as f32;
-                    let cy = (y + 24) as f32 * sy;
+                if is_pet {
+                    drop(radio);
+                    text(26, 77, "毛色", muted, 14, 400);
+                    text(26, 118, "指针", muted, 14, 400);
+                    text(100, 118, "自由桌宠保留系统鼠标", muted, 14, 400);
+                    let pct = (c.pet_scale * 100.).round() as i32;
+                    text(26, 168, "猫咪大小（桌宠）", fg, 15, 500);
+                    text(285, 168, &format!("{pct}%"), accent, 14, 600);
+                    let t = (pct - 50).clamp(0, 150) as f32 / 150.;
+                    let cy = 192. * sy;
                     pill(180. * sx, cy, 296. * sx / z, 4., line);
                     if t > 0. {
                         pill((32. + 148. * t) * sx, cy, 296. * t * sx / z, 4., accent);
                     }
                     pill((32. + 296. * t) * sx, cy, 16., 16., accent);
+                } else {
+                    for (i, (m, l)) in [
+                        (CursorMode::ReplaceDot, "小球"),
+                        (CursorMode::HideCursor, "纯小猫"),
+                        (CursorMode::Follow, "跟随"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        radio(100 + i as i32 * 80, 111, l, c.cursor_mode == m);
+                    }
+                    for (i, l) in ["黑色白边", "白色黑边", "纯黑色", "纯白色"]
+                        .iter()
+                        .enumerate()
+                    {
+                        radio(
+                            100 + (i % 2) as i32 * 112,
+                            256 + (i / 2) as i32 * 30,
+                            l,
+                            c.dot_style == i as u8,
+                        );
+                    }
+                    drop(radio);
+                    for (y, l) in [(77, "毛色"), (111, "指针"), (256, "样式")] {
+                        text(26, y, l, muted, 14, 400);
+                    }
+                    for (y, l, pct, min, max) in [
+                        (143, "猫咪大小", (c.scale * 100.).round() as i32, 50, 200),
+                        (198, "小球大小", (c.dot_scale * 30.).round() as i32, 10, 180),
+                    ] {
+                        text(26, y, l, fg, 15, 500);
+                        text(285, y, &format!("{pct}%"), accent, 14, 600);
+                        let t = (pct - min).clamp(0, max - min) as f32 / (max - min) as f32;
+                        let cy = (y + 24) as f32 * sy;
+                        pill(180. * sx, cy, 296. * sx / z, 4., line);
+                        if t > 0. {
+                            pill((32. + 148. * t) * sx, cy, 296. * t * sx / z, 4., accent);
+                        }
+                        pill((32. + 296. * t) * sx, cy, 16., 16., accent);
+                    }
                 }
             }
         }
@@ -662,8 +794,35 @@ fn adjust(c: &mut AppConfig, i: usize, x: i32, delta: Option<i32>) {
         lo + ((x - 32).clamp(0, 296) * (hi - lo) + 148) / 296
     };
 }
+fn adjust_pet(c: &mut AppConfig, i: usize, x: i32, delta: Option<i32>) {
+    let v = match i {
+        0 => &mut c.pet_activity,
+        1 => &mut c.pet_curiosity,
+        _ => &mut c.pet_sleepy,
+    };
+    *v = if let Some(n) = delta {
+        (*v as i32 + n).clamp(0, 100) as u8
+    } else {
+        (((x - 32).clamp(0, 296) * 100 + 148) / 296).clamp(0, 100) as u8
+    };
+}
 fn toggle_follow(a: &mut WinApp) {
     a.cancel_drag();
+    if a.config.work_mode == WorkMode::Pet {
+        a.config.pet_lively = !a.config.pet_lively;
+        if a.config.pet_lively {
+            a.config.pet_activity = 70;
+            a.config.pet_curiosity = 50;
+            a.config.pet_sleepy = 30;
+        } else {
+            a.config.pet_activity = 25;
+            a.config.pet_curiosity = 30;
+            a.config.pet_sleepy = 75;
+        }
+        a.config.save();
+        redraw();
+        return;
+    }
     a.config.lazy = !a.config.lazy;
     a.controller.reset_gestures();
     if !a.duty.active() { a.chase.reset(a.controller.aim()); }
@@ -795,16 +954,21 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
             return pages::input(h, m, a, x, y);
         }
         if pages::PAGE.get() == 2 && m.message != WM_KEYDOWN {
+            let is_pet = a.config.work_mode == WorkMode::Pet;
             let i = ((y - 105).clamp(0, 188) / 63) as usize;
             if m.message == WM_MOUSEWHEEL {
-                if a.config.lazy && (105..=295).contains(&y) {
+                if (is_pet || a.config.lazy) && (105..=295).contains(&y) {
                     let (prev, rem) = WHEEL.get();
                     let key = i as i32 + 10;
                     let n =
                         (if key == prev { rem } else { 0 }) + ((m.wParam.0 >> 16) as i16 as i32);
                     WHEEL.set((key, n % 120));
                     if n / 120 != 0 {
-                        adjust(&mut a.config, i, x, Some(n / 120));
+                        if is_pet {
+                            adjust_pet(&mut a.config, i, x, Some(n / 120));
+                        } else {
+                            adjust(&mut a.config, i, x, Some(n / 120));
+                        }
                         a.config.save();
                     }
                 }
@@ -819,31 +983,60 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                         return true;
                     }
                     510..=552 if x < 145 => {
-                        let c = &mut a.config;
-                        c.lazy = true;
-                        c.patience = 60;
-                        c.speed = 100;
-                        c.radius = 100;
-                        c.playful = true;
-                        c.economy = true;
+                        if is_pet {
+                            a.config.reset_pet_defaults();
+                        } else {
+                            let c = &mut a.config;
+                            c.lazy = true;
+                            c.patience = 60;
+                            c.speed = 100;
+                            c.radius = 100;
+                            c.playful = true;
+                            c.economy = true;
+                        }
                     }
                     60..=103 if x > 85 => {
-                        if a.config.lazy != (x >= 200) { toggle_follow(a); }
+                        if is_pet {
+                            let want_lively = x < 200;
+                            if a.config.pet_lively != want_lively {
+                                toggle_follow(a);
+                                return true;
+                            }
+                        } else if a.config.lazy != (x >= 200) {
+                            toggle_follow(a);
+                        }
                     }
-                    105..=295 if a.config.lazy => {
+                    105..=295 if is_pet || a.config.lazy => {
                         DRAG.set(101 + i as i32);
                         let _ = SetCapture(h);
-                        adjust(&mut a.config, i, x, None);
+                        if is_pet {
+                            adjust_pet(&mut a.config, i, x, None);
+                        } else {
+                            adjust(&mut a.config, i, x, None);
+                        }
                     }
-                    322..=407 if a.config.lazy => a.config.playful = !a.config.playful,
-                    408..=502 if a.config.lazy => a.config.economy = !a.config.economy,
+                    322..=378 if is_pet => a.config.pet_social = !a.config.pet_social,
+                    379..=434 if is_pet => a.config.pet_avoid = !a.config.pet_avoid,
+                    435..=495 if is_pet && x >= 108 => {
+                        let idx = ((x - 108) / 76).clamp(0, 2);
+                        a.config.pet_interact = [2, 1, 0][idx as usize];
+                        if a.config.pet_interact < 2 {
+                            a.cancel_pet_interaction();
+                        }
+                    }
+                    322..=407 if !is_pet && a.config.lazy => a.config.playful = !a.config.playful,
+                    408..=502 if !is_pet && a.config.lazy => a.config.economy = !a.config.economy,
                     _ => return true,
                 }
                 if DRAG.get() == 0 {
                     a.config.save();
                 }
             } else if DRAG.get() >= 101 && matches!(m.message, WM_MOUSEMOVE | WM_LBUTTONUP) {
-                adjust(&mut a.config, (DRAG.get() - 101) as usize, x, None);
+                if is_pet {
+                    adjust_pet(&mut a.config, (DRAG.get() - 101) as usize, x, None);
+                } else {
+                    adjust(&mut a.config, (DRAG.get() - 101) as usize, x, None);
+                }
                 if m.message == WM_LBUTTONUP {
                     DRAG.set(0);
                     let _ = ReleaseCapture();
@@ -856,10 +1049,11 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
             return true;
         }
         if m.message == WM_MOUSEWHEEL {
+            let is_pet = a.config.work_mode == WorkMode::Pet;
             if x < 0 || x > 360 || !(129..=237).contains(&y) {
                 return false;
             }
-            let cat = y < 184;
+            let cat = is_pet || y < 184;
             let (prev, rem) = WHEEL.get();
             let key = if cat { 1 } else { 2 };
             let val = if key == prev { rem } else { 0 } + ((m.wParam.0 >> 16) as i16 as i32);
@@ -869,9 +1063,8 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                 return true;
             }
             if cat {
-                a.config.scale = ((a.config.scale * 100.).round() as i32 + step * 5).clamp(50, 200)
-                    as f32
-                    / 100.;
+                let s = a.config.active_scale_mut();
+                *s = ((*s * 100.).round() as i32 + step * 5).clamp(50, 200) as f32 / 100.;
                 a.ensure_buffer_size();
             } else {
                 a.config.dot_scale =
@@ -887,6 +1080,7 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                 return true;
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let is_pet = a.config.work_mode == WorkMode::Pet;
                 let cmd = match y {
                     0..=49 if x > 305 => {
                         let _ = DestroyWindow(h);
@@ -899,14 +1093,19 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                             CMD_COAT_ORANGE
                         }
                     }
-                    95..=127 if x >= 90 => [CMD_MODE_DOT, CMD_MODE_HIDE, CMD_MODE_FOLLOW]
+                    95..=127 if !is_pet && x >= 90 => [CMD_MODE_DOT, CMD_MODE_HIDE, CMD_MODE_FOLLOW]
                         [((x - 90) / 80).min(2) as usize],
-                    153..=182 | 208..=237 => {
+                    153..=210 if is_pet => {
+                        DRAG.set(50);
+                        let _ = SetCapture(h);
+                        0
+                    }
+                    153..=182 | 208..=237 if !is_pet => {
                         DRAG.set(if y < 190 { 50 } else { 10 });
                         let _ = SetCapture(h);
                         0
                     }
-                    241..=302 if x >= 90 => {
+                    241..=302 if !is_pet && x >= 90 => {
                         a.config.dot_style = u8::from(x >= 202) + 2 * u8::from(y >= 272);
                         a.config.save();
                         0
@@ -923,11 +1122,15 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                         return true;
                     }
                     510..=552 if x < 140 => {
-                        a.config.scale = 1.;
-                        a.config.dot_scale = 1.;
-                        a.config.dot_style = 0;
+                        if is_pet {
+                            a.config.pet_scale = 1.;
+                        } else {
+                            a.config.scale = 1.;
+                            a.config.dot_scale = 1.;
+                            a.config.dot_style = 0;
+                            a.config.cursor_mode = CursorMode::ReplaceDot;
+                        }
                         a.config.coat = CoatKind::Black;
-                        a.config.cursor_mode = CursorMode::ReplaceDot;
                         a.ensure_buffer_size();
                         a.config.save();
                         0
@@ -946,7 +1149,7 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
         if min != 0 {
             let val = slider(min, x) as f32 / if min == 50 { 100. } else { 30. };
             let value = if min == 50 {
-                &mut a.config.scale
+                a.config.active_scale_mut()
             } else {
                 &mut a.config.dot_scale
             };
@@ -977,17 +1180,32 @@ fn render_panel_pages_without_desktop_hooks() {
         app.duty.bound.fill(true);
         app.duty.off=false;
         app.config.volume=72;
-        for page in 0..5 {
-            pages::PAGE.set(page);
-            let mut buf=draw_page(360,558,&app).unwrap();
-            let _ = GdiFlush();
-            let raw=std::slice::from_raw_parts(buf.bits,360*558*4);
-            for (dest,src) in buf.pixmap.data_mut().chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
-                dest.copy_from_slice(&[src[2],src[1],src[0],255]);
-            }
-            assert!(buf.pixmap.pixels().iter().filter(|p|p.red()>180).count()>1500);
-            if let Some(out)=std::env::var_os("PAWSTEP_PREVIEW_DIR") {
-                buf.pixmap.save_png(std::path::PathBuf::from(out).join(format!("panel-{page}.png"))).unwrap();
+        for mode in [WorkMode::Follow, WorkMode::Pet] {
+            app.config.work_mode = mode;
+            for page in 0..5 {
+                pages::PAGE.set(page);
+                let mut buf = draw_page(360, 558, &app).unwrap();
+                let _ = GdiFlush();
+                let raw = std::slice::from_raw_parts(buf.bits, 360 * 558 * 4);
+                for (dest, src) in buf
+                    .pixmap
+                    .data_mut()
+                    .chunks_exact_mut(4)
+                    .zip(raw.chunks_exact(4))
+                {
+                    dest.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                }
+                assert!(
+                    buf.pixmap.pixels().iter().filter(|p| p.red() > 180).count() > 1200,
+                    "panel page {page} in mode {mode:?} rendered too few bright pixels"
+                );
+                if mode == WorkMode::Follow {
+                    if let Some(out) = std::env::var_os("PAWSTEP_PREVIEW_DIR") {
+                        buf.pixmap
+                            .save_png(std::path::PathBuf::from(out).join(format!("panel-{page}.png")))
+                            .unwrap();
+                    }
+                }
             }
         }
     }

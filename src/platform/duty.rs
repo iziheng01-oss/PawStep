@@ -20,7 +20,7 @@ pub(super) enum Phase {
     Back,
     Demo,
 }
-pub(super) const DEFAULT: [u32; 4] = [0x350, 0x353, 0x34C, 0x34D];
+pub(super) const DEFAULT: [u32; 5] = [0x350, 0x353, 0x34C, 0x34D, 0x344];
 pub(super) struct Duty {
     pub off: bool,
     pub phase: Phase,
@@ -78,6 +78,7 @@ impl Duty {
                         "hide_key" => d.keys[0] = n & 4095,
                         "style_key" => d.keys[2] = n & 4095,
                         "panel_key" => d.keys[3] = n & 4095,
+                        "mode_key" => d.keys[4] = n & 4095,
                         "rest_key" => d.keys[1] = n & 4095,
                         _ => {}
                     }
@@ -96,7 +97,7 @@ impl Duty {
                 concat!(
                     "remember={}\noff={}\nanimate={}\nexclude={}\n",
                     "screen={}\nslot={}\ngap={}\n",
-                    "hide_key={}\nrest_key={}\nstyle_key={}\npanel_key={}\n"
+                    "hide_key={}\nrest_key={}\nstyle_key={}\npanel_key={}\nmode_key={}\n"
                 ),
                 self.remember as u8,
                 (self.off && self.remember) as u8,
@@ -108,7 +109,8 @@ impl Duty {
                 self.keys[0],
                 self.keys[1],
                 self.keys[2],
-                self.keys[3]
+                self.keys[3],
+                self.keys[4]
             );
             let _ = std::fs::write(p.with_file_name("duty.ini"), data);
         }
@@ -190,6 +192,51 @@ fn point(d: &Duty, scale: f32) -> (f32, f32) {
     )
 }
 
+pub(super) fn work_areas(mode: u8, anchor: (f32, f32)) -> Vec<crate::contracts::Area> {
+    use crate::contracts::{Area, Point};
+    let mut v: Vec<MONITORINFO> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(workareas),
+            LPARAM(&mut v as *mut _ as isize),
+        );
+    }
+    let to_area = |m: &MONITORINFO| Area {
+        min: Point {
+            x: m.rcWork.left as f32,
+            y: m.rcWork.top as f32,
+        },
+        max: Point {
+            x: m.rcWork.right as f32,
+            y: m.rcWork.bottom as f32,
+        },
+    };
+    match mode {
+        1 => v
+            .iter()
+            .find(|m| m.dwFlags & 1 != 0)
+            .or_else(|| v.first())
+            .map(|m| vec![to_area(m)])
+            .unwrap_or_default(),
+        2 => v
+            .iter()
+            .find(|m| {
+                let r = m.rcMonitor;
+                anchor.0 >= r.left as f32
+                    && anchor.0 < r.right as f32
+                    && anchor.1 >= r.top as f32
+                    && anchor.1 < r.bottom as f32
+            })
+            .or_else(|| v.iter().find(|m| m.dwFlags & 1 != 0))
+            .or_else(|| v.first())
+            .map(|m| vec![to_area(m)])
+            .unwrap_or_default(),
+        _ => v.iter().map(to_area).collect(),
+    }
+}
+
 impl WinApp {
     pub(super) fn set_capture(&mut self) {
         let mode = if self.duty.exclude {
@@ -241,18 +288,19 @@ impl WinApp {
         }
     }
     pub(super) fn check_destination(&mut self) {
-        if self.duty.destination != point(&self.duty, self.config.scale) {
+        if self.duty.destination != point(&self.duty, self.config.active_scale()) {
             self.begin_trip(true);
         }
     }
     pub(super) fn relocate(&mut self) {
-        self.duty.destination = point(&self.duty, self.config.scale);
+        self.duty.destination = point(&self.duty, self.config.active_scale());
         if self.duty.off {
             self.begin_trip(true);
         }
     }
     pub(super) fn begin_trip(&mut self, off: bool) {
         self.cancel_drag();
+        self.cancel_pet_interaction();
         self.controller.reset_for_trip();
         self.controller.alert();
         self.controller
@@ -262,7 +310,7 @@ impl WinApp {
         self.render_due = 0.;
         self.duty.off = off;
         if off {
-            self.duty.destination = point(&self.duty, self.config.scale);
+            self.duty.destination = point(&self.duty, self.config.active_scale());
             self.duty.phase(Phase::Out);
         } else {
             self.controller.trigger(ClipId::Wake);
@@ -345,7 +393,15 @@ impl WinApp {
             }
             Phase::Stretch if t > 1.1 => {
                 self.controller.drop_grab();
-                self.duty.phase(Phase::Back);
+                if self.config.work_mode == WorkMode::Pet {
+                    let cur = self.controller.root_screen();
+                    self.pet.sync_position(crate::contracts::Point { x: cur.0, y: cur.1 });
+                    self.duty.phase(Phase::Work);
+                    self.sync_cursor_replacement();
+                    self.audio.set_enabled(self.config.sound_enabled);
+                } else {
+                    self.duty.phase(Phase::Back);
+                }
             }
             Phase::Back => {
                 let target = panel::parking(p.0, p.1, scale).unwrap_or(p);
