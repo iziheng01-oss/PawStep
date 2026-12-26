@@ -1,0 +1,62 @@
+name: Windows verification
+on:
+  push:
+    branches: [main, "codex/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Add Windows SDK resource compiler
+        shell: pwsh
+        run: |
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName | Select-Object -Last 1
+          if (!$sdk) { throw 'Windows SDK missing' }
+          $sdk.DirectoryName >> $env:GITHUB_PATH
+      - run: cargo test --locked --release
+      - run: ./scripts/replay.ps1
+      - run: cargo build --locked --release
+      - name: Prepare unsigned review bundle
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $meta.packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw 'Version mismatch' }
+          New-Item -ItemType Directory candidate | Out-Null
+          Copy-Item target/release/PawStep.exe,CHANGELOG.md candidate
+          $exe = Get-Item candidate/PawStep.exe
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash
+          "$hash  PawStep.exe" | Set-Content candidate/SHA256SUMS -Encoding ascii
+          @{ version=$version; architecture='windows-x64'; file=$exe.Name; size=$exe.Length; sha256=$hash; commit=$env:GITHUB_SHA; signed=$false } | ConvertTo-Json | Set-Content candidate/review.json -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: review-windows-x64
+          path: candidate/
+          retention-days: 7
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: windows
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: review-windows-x64
+          path: candidate
+      - name: Create private draft for review only
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $artifacts = (Get-ChildItem candidate -File).FullName
+          gh release create $env:GITHUB_REF_NAME @artifacts --verify-tag --draft --repo $env:GITHUB_REPOSITORY --title "$env:GITHUB_REF_NAME (unsigned review)" --notes-file candidate/CHANGELOG.md
