@@ -896,6 +896,10 @@ impl CatController {
         self.reported_state
     }
 
+    pub fn sleep_settled(&self) -> bool {
+        self.state() == ClipId::Sleep && self.blend.is_none()
+    }
+
     pub fn reset_gestures(&mut self){
         self.shake.reset(); self.shake_read=ShakeRead::default(); self.pending_shake=None;
         self.hold_w=0.; self.shake_armed=true; self.shake_latched=false;

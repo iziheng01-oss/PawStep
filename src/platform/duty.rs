@@ -13,6 +13,7 @@ use windows::Win32::{
 pub(super) enum Phase {
     Work,
     Out,
+    Settling,
     Sleep,
     Wake,
     Stretch,
@@ -96,6 +97,7 @@ impl Duty {
         match self.phase {
             Phase::Work => "营业中",
             Phase::Out => "正在去休息",
+            Phase::Settling => "正在趴下",
             Phase::Sleep => "休息中",
             Phase::Wake | Phase::Stretch => "正在起床",
             Phase::Back => "正在返回",
@@ -287,8 +289,12 @@ impl WinApp {
                     .trip(&mut self.controller, self.duty.destination, scale, dt, now)
                 {
                     self.controller.nap();
-                    self.duty.phase(Phase::Sleep);
+                    self.duty.phase(Phase::Settling);
                 }
+            }
+            Phase::Settling if self.controller.sleep_settled() => {
+                self.duty.phase(Phase::Sleep);
+                self.render_due = 0.;
             }
             Phase::Sleep => {
                 if self.duty.animate {

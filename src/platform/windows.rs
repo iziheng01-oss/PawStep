@@ -1036,9 +1036,9 @@ impl WinApp {
         self.ripples.retain(|r| r.age < 0.5);
 
         self.update_dot(cx,cy);
-        if self.duty.phase==Phase::Sleep && !self.duty.animate && self.duty.elapsed>2.5 && self.render_due>0. {return;}
-        let hz=if self.duty.phase==Phase::Sleep{10.}else if self.config.lazy && self.config.economy && self.ripples.is_empty() && self.controller.flourish==0. {
-            match out.state {ClipId::Sleep=>12.,ClipId::Sit=>20.,ClipId::Idle=>30.,ClipId::Walk=>60.,_=>0.}
+        if self.duty.phase==Phase::Sleep && !self.duty.animate && self.render_due>0. {return;}
+        let hz=if self.duty.phase==Phase::Sleep{10.}else if !self.duty.active() && self.config.lazy && self.config.economy && self.ripples.is_empty() && self.controller.flourish==0. {
+            match out.state {ClipId::Sleep if self.controller.sleep_settled()=>12.,ClipId::Sit=>20.,ClipId::Idle=>30.,ClipId::Walk=>60.,_=>0.}
         }else{0.};
         if hz>0. && now_ms+1.<self.render_due && self.last_draw+1000./hz>now_ms+1. {return;}
         self.last_draw=now_ms;
@@ -1438,8 +1438,8 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
                 let frame_dur = if app.duty.phase==Phase::Sleep {Duration::from_millis(50)} else if app.paused
                     || app.hidden_by_fullscreen
-                    || (!app.config.lazy && app.controller.state() == ClipId::Sleep)
-                    || (app.config.lazy && app.config.economy && app.now_ms()-app.last_move>180. && matches!(app.controller.state(),ClipId::Idle|ClipId::Sit|ClipId::Sleep))
+                    || (!app.duty.active() && !app.config.lazy && app.controller.sleep_settled())
+                    || (!app.duty.active() && app.config.lazy && app.config.economy && app.now_ms()-app.last_move>180. && (matches!(app.controller.state(),ClipId::Idle|ClipId::Sit) || app.controller.sleep_settled()))
                 {
                     sleep_frame_dur
                 } else {

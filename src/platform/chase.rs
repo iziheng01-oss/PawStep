@@ -479,6 +479,24 @@ mod tests {
         assert!(hit);
     }
     #[test]
+    fn nap_keeps_active_frames_through_blend() {
+        for hz in [60, 120] {
+            let (_, _, mut cat) = setup();
+            cat.nap();
+            let mut lie = false;
+            let mut blending = false;
+            for i in 0..hz * 5 {
+                cat.update(1. / hz as f32, Some(i as f64 * 1000. / hz as f64));
+                if cat.state() == ClipId::LieDown {
+                    assert!(!cat.sleep_settled());
+                    lie = true;
+                }
+                blending |= cat.state() == ClipId::Sleep && !cat.sleep_settled();
+            }
+            assert!(lie && blending && cat.sleep_settled());
+        }
+    }
+    #[test]
     fn nap_trip_and_return() {
         let (_, mut f, mut cat) = setup();
         cat.reset_for_trip();
