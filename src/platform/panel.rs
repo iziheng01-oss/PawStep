@@ -279,7 +279,14 @@ unsafe fn paint(h: HWND, a: &WinApp) {
     let screen = BeginPaint(h, &mut ps);
     let r = bounds(h);
     let (width, height) = (r.right - r.left, r.bottom - r.top);
-    if let Ok(mut buf) = LayeredBuffer::new(width as u32, height as u32) {
+    if let Ok(buf) = draw_page(width,height,a) {
+        let _ = BitBlt(screen, 0, 0, width, height, buf.hdc, 0, 0, SRCCOPY);
+    }
+    let _ = EndPaint(h, &ps);
+}
+
+unsafe fn draw_page(width:i32,height:i32,a:&WinApp)->Result<LayeredBuffer,String> {
+        let mut buf=LayeredBuffer::new(width as u32, height as u32)?;
         let dc = buf.hdc;
         let sx = width as f32 / 360.;
         let sy = height as f32 / 558.;
@@ -539,48 +546,8 @@ unsafe fn paint(h: HWND, a: &WinApp) {
                 }
             }
         }
-        let mut logo = PathBuilder::new();
-        for (i, (x, y)) in [
-            (15., 27.),
-            (16., 15.),
-            (23., 21.),
-            (30., 21.),
-            (37., 15.),
-            (38., 29.),
-            (35., 35.),
-            (27., 38.),
-            (18., 35.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i == 0 {
-                logo.move_to(x * sx, y * sy);
-            } else {
-                logo.line_to(x * sx, y * sy);
-            }
-        }
-        logo.close();
-        let mut ink = Paint::default();
-        ink.set_color_rgba8(245, 245, 245, 255);
-        buf.pixmap.fill_path(
-            &logo.finish().unwrap(),
-            &ink,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-        for x in [22., 31.] {
-            shape(
-                &mut buf.pixmap,
-                x * sx - 1.5 * z,
-                27. * sy,
-                3. * z,
-                4. * z,
-                1.5 * z,
-                15,
-            );
-        }
+        let mark = render_tray_icon(px(32,z).max(1) as u32);
+        buf.pixmap.draw_pixmap(px(10,sx),px(11,sy),mark.as_ref(), &tiny_skia::PixmapPaint::default(),Transform::identity(),None);
         let mut path = PathBuilder::new();
         for sign in [-1., 1.] {
             path.move_to(328. * sx - 6. * z, 27. * sy - 6. * z * sign);
@@ -635,9 +602,7 @@ unsafe fn paint(h: HWND, a: &WinApp) {
             SelectObject(dc, old);
             let _ = DeleteObject(font);
         }
-        let _ = BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-    }
-    let _ = EndPaint(h, &ps);
+        Ok(buf)
 }
 
 fn resize(mut r: RECT, edges: i32, dx: i32, dy: i32, z: f32) -> RECT {
@@ -1001,5 +966,29 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
         }
         let _ = InvalidateRect(h, None, false);
         true
+    }
+}
+
+#[test]
+fn render_panel_pages_without_desktop_hooks() {
+    unsafe {
+        let mut app=WinApp::new(HWND::default(),HWND::default(),AppConfig::default()).unwrap();
+        app.duty.keys=duty::DEFAULT;
+        app.duty.bound.fill(true);
+        app.duty.off=false;
+        app.config.volume=72;
+        for page in 0..5 {
+            pages::PAGE.set(page);
+            let mut buf=draw_page(360,558,&app).unwrap();
+            let _ = GdiFlush();
+            let raw=std::slice::from_raw_parts(buf.bits,360*558*4);
+            for (dest,src) in buf.pixmap.data_mut().chunks_exact_mut(4).zip(raw.chunks_exact(4)) {
+                dest.copy_from_slice(&[src[2],src[1],src[0],255]);
+            }
+            assert!(buf.pixmap.pixels().iter().filter(|p|p.red()>180).count()>1500);
+            if let Some(out)=std::env::var_os("PAWSTEP_PREVIEW_DIR") {
+                buf.pixmap.save_png(std::path::PathBuf::from(out).join(format!("panel-{page}.png"))).unwrap();
+            }
+        }
     }
 }

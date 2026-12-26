@@ -115,7 +115,7 @@ fn blit(sheet: &mut Pixmap, tile: &Pixmap, col: u32, row: u32, cell: u32) {
 }
 
 pub fn export_app_ico(out_path: &Path) -> Result<(), String> {
-    let sizes = [32u32, 64u32];
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut pngs: Vec<(u32, Vec<u8>)> = Vec::new();
     for s in sizes {
         let pm = render_tray_icon(s);

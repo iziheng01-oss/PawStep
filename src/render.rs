@@ -2639,39 +2639,41 @@ pub fn draw_away_dot_centered(pixmap: &mut Pixmap, dpi_scale: f32, sub_x: f32, s
     }
 }
 
-/// Crisp system-tray / app icon matching the exact SVG favicon of `cat-cursor-xi.vercel.app`.
+/// PawStep mark. Draw the four toes and the ear-shaped pad at final resolution.
 pub fn render_tray_icon(size: u32) -> Pixmap {
     let mut pixmap = Pixmap::new(size, size).expect("valid tray icon size");
-    let s = size as f32 / 64.0;
-    let tf = Transform::from_translate(-1.57, -2.11).post_scale(s * (64.0 / 61.39), s * (64.0 / 61.39));
-
-    let mut pb = PathBuilder::new();
-    pb.move_to(9.0, 6.0);
-    pb.cubic_to(8.0, 5.0, 6.0, 6.0, 6.0, 8.0);
-    pb.line_to(9.0, 41.0);
-    pb.cubic_to(10.0, 50.0, 18.0, 54.0, 27.0, 53.0);
-    pb.line_to(38.0, 52.0);
-    pb.cubic_to(41.0, 56.0, 45.0, 60.0, 51.0, 60.0);
-    pb.cubic_to(56.0, 60.0, 60.0, 56.0, 58.0, 52.0);
-    pb.cubic_to(57.0, 50.0, 54.0, 50.0, 53.0, 52.0);
-    pb.cubic_to(52.0, 54.0, 49.0, 53.0, 47.0, 50.0);
-    pb.cubic_to(52.0, 45.0, 53.0, 39.0, 51.0, 33.0);
-    pb.line_to(52.0, 17.0);
-    pb.cubic_to(52.0, 14.0, 49.0, 13.0, 47.0, 15.0);
-    pb.line_to(37.0, 24.0);
-    pb.cubic_to(34.0, 23.0, 31.0, 23.0, 28.0, 24.0);
-    pb.close();
-
-    if let Some(body) = pb.finish() {
-        stroke_round(&mut pixmap, &body, rgb(COL_STICKER, 255), 7.0, tf);
-        fill_path(&mut pixmap, &body, rgb(COL_STICKER, 255), tf, None);
-        fill_path(&mut pixmap, &body, rgb(COL_INK, 255), tf, None);
+    let s = size as f32 / 64.;
+    let tf = Transform::from_scale(s, s);
+    let mut tile = PathBuilder::new();
+    tile.move_to(18., 1.);
+    tile.line_to(46., 1.);
+    tile.quad_to(63., 1., 63., 18.);
+    tile.line_to(63., 46.);
+    tile.quad_to(63., 63., 46., 63.);
+    tile.line_to(18., 63.);
+    tile.quad_to(1., 63., 1., 46.);
+    tile.line_to(1., 18.);
+    tile.quad_to(1., 1., 18., 1.);
+    tile.close();
+    fill_path(&mut pixmap, &tile.finish().unwrap(), Color::from_rgba8(15,15,15,255), tf, None);
+    let ink = Color::from_rgba8(249,249,249,255);
+    for (x,y,rx,ry) in [(12.,26.,5.,6.5),(24.,15.5,5.8,7.5),(40.,15.5,5.8,7.5),(52.,26.,5.,6.5)] {
+        fill_path(&mut pixmap, &oval_path(x,y,rx,ry).unwrap(), ink, tf, None);
     }
-    for (cx, cy) in [(21.0, 37.0), (37.0, 36.0)] {
-        if let Some(eye) = PathBuilder::from_circle(cx, cy, 4.6) {
-            stroke_round(&mut pixmap, &eye, Color::from_rgba8(0xE9, 0xB5, 0x3A, 255), 3.0, tf);
-        }
-    }
+    let mut pad = PathBuilder::new();
+    pad.move_to(16.,39.);
+    pad.line_to(20.,28.);
+    pad.quad_to(21.,25.,24.,27.);
+    pad.line_to(29.,31.);
+    pad.quad_to(32.,30.,35.,31.);
+    pad.line_to(40.,27.);
+    pad.quad_to(43.,25.,44.,28.);
+    pad.line_to(48.,39.);
+    pad.cubic_to(53.,51.,45.,57.,36.,54.);
+    pad.quad_to(32.,52.,28.,54.);
+    pad.cubic_to(19.,57.,11.,51.,16.,39.);
+    pad.close();
+    fill_path(&mut pixmap, &pad.finish().unwrap(), ink, tf, None);
     pixmap
 }
 

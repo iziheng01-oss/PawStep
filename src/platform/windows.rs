@@ -614,6 +614,8 @@ impl WinApp {
             next_tray_retry: None,
         };
 
+        #[cfg(test)]
+        if hwnd.is_invalid() { return Ok(app); }
         app.audio.set_volume(app.config.volume);
         app.ensure_tray_icon();
         app.set_capture();
@@ -1273,8 +1275,10 @@ impl WinApp {
 
 impl Drop for WinApp {
     fn drop(&mut self) {
-        restore_system_cursors();
-        self.remove_tray_icon();
+        if !self.hwnd.is_invalid() {
+            restore_system_cursors();
+            self.remove_tray_icon();
+        }
         unsafe {
             if IsWindow(self.away_hwnd).as_bool() {
                 let _ = DestroyWindow(self.away_hwnd);
@@ -1293,7 +1297,6 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         restore_system_cursors();
         prev_hook(info);
     }));
-    let _cursor_guard = CursorGuard;
     let _timer_guard = TimerPeriodGuard::new();
 
     unsafe {
@@ -1305,6 +1308,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             return Ok(());
         }
 
+        let _cursor_guard = CursorGuard;
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
