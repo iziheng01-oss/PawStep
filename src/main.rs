@@ -2,6 +2,10 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod clips;
+mod contracts;
+mod pet;
+mod physics;
+mod animation;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod config;
 #[cfg_attr(not(windows), allow(dead_code))]
