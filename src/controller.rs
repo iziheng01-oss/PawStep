@@ -929,6 +929,61 @@ impl CatController {
         (self.gx_to_px(self.root_x), self.gz_to_py(self.root_z))
     }
 
+    /// Purely translates the cat and its feet/anchors to screen position `(x, y)` without locomotion.
+    pub fn teleport(&mut self, x: f32, y: f32, now_ms: f64) {
+        let nx = self.px_to_gx(x);
+        let nz = self.py_to_gz(y);
+        let dx = nx - self.root_x;
+        let dz = nz - self.root_z;
+        self.root_x = nx;
+        self.root_z = nz;
+        let tx = nx + self.facts.reach * self.yaw.sin();
+        let tz = nz + self.facts.reach * self.yaw.cos();
+        self.target_x = tx;
+        self.target_z = tz;
+        self.hold_x = tx;
+        self.hold_z = tz;
+        self.action.hx += dx;
+        self.action.hz += dz;
+        self.vel_x = 0.0;
+        self.vel_z = 0.0;
+        self.yaw_v = 0.0;
+        self.speed_sm = 0.0;
+        self.gait = ClipId::Idle;
+        self.walk_off_t = 0.0;
+        self.run_on_t = 0.0;
+        self.back_push = 0.0;
+        self.sidestep_mode = false;
+        self.sidestep_dir = 0.0;
+        self.turn_target = None;
+        self.dash = None;
+        self.hist.clear();
+        self.spring.vx = 0.0;
+        self.spring.vz = 0.0;
+        self.spring.tx = 0.0;
+        self.spring.tz = 0.0;
+        self.spring.ax = 0.0;
+        self.spring.az = 0.0;
+        self.spring.tail_x = 0.0;
+        self.spring.tail_v = 0.0;
+        for f in self.feet.iter_mut().flatten() {
+            f.x += dx;
+            f.z += dz;
+            f.bx += dx;
+            f.bz += dz;
+            f.rx = 0.0;
+            f.rz = 0.0;
+            f.h = 0.0;
+            f.step = None;
+        }
+        self.cur_x = self.gx_to_px(tx);
+        self.cur_y = self.gz_to_py(tz);
+        self.anchor_px = self.cur_x;
+        self.anchor_py = self.cur_y;
+        self.cur_t = Some(now_ms);
+        self.cur_seen = true;
+    }
+
     pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
         if dpi_scale.is_finite() && dpi_scale > 0.0 {
             self.dpi_scale = dpi_scale.clamp(0.5, 4.0);

@@ -3,6 +3,40 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn find_windows_rc() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "x64",
+    };
+    let roots = [
+        env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        env::var_os("ProgramFiles").map(PathBuf::from),
+    ];
+    let mut found: Vec<PathBuf> = Vec::new();
+    for root in roots.into_iter().flatten() {
+        let bin_dir = root.join("Windows Kits").join("10").join("bin");
+        let Ok(entries) = fs::read_dir(&bin_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(arch).join("rc.exe");
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+        }
+        let direct = bin_dir.join(arch).join("rc.exe");
+        if direct.is_file() {
+            found.push(direct);
+        }
+    }
+    found.sort();
+    found.pop()
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/cat.ico");
@@ -55,17 +89,20 @@ fn main() {
         }
         println!("cargo:warning=windres not found; building without embedded manifest/icon resource");
     } else if target_env == "msvc" {
-        let status = Command::new("rc.exe")
-            .args([
-                "/fo",
-                res_path.to_str().unwrap(),
-                rc_path.to_str().unwrap(),
-            ])
-            .status();
-        if let Ok(s) = status {
-            if s.success() {
-                println!("cargo:rustc-link-arg={}", res_path.display());
-                return;
+        if let Some(rc_exe) = find_windows_rc() {
+            let status = Command::new(&rc_exe)
+                .args([
+                    "/nologo",
+                    "/fo",
+                    res_path.to_str().unwrap(),
+                    rc_path.to_str().unwrap(),
+                ])
+                .status();
+            if let Ok(s) = status {
+                if s.success() {
+                    println!("cargo:rustc-link-arg={}", res_path.display());
+                    return;
+                }
             }
         }
         println!("cargo:warning=rc.exe not found; building without embedded manifest/icon resource");

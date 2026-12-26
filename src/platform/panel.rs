@@ -17,6 +17,9 @@ pub(super) const PANEL_W: i32 = 560;
 pub(super) const PANEL_H: i32 = 480;
 pub(super) const FOLLOW_RANGES: [(i32, i32); 3] = [(0, 100), (20, 200), (20, 300)];
 
+const QUIT_W: i32 = 112;
+const QUIT_H: i32 = 42;
+
 pub(super) fn redraw() {
     let h = PANEL.get();
     if !h.is_invalid() {
@@ -26,18 +29,36 @@ pub(super) fn redraw() {
     }
 }
 
-pub(super) fn control(a: &WinApp) {
-    pages::select(0);
-    open(a);
+/// Tray left-click: if settings window is already open, close/hide it; otherwise open it.
+pub(super) fn toggle(a: &WinApp) {
+    close_quit_popup();
+    let h = PANEL.get();
+    if !h.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(h);
+        }
+    } else {
+        open(a);
+    }
+}
+
+fn close_quit_popup() {
+    let q = QUIT_POPUP.get();
+    if !q.is_invalid() {
+        unsafe {
+            let _ = DestroyWindow(q);
+        }
+    }
 }
 
 thread_local! {
     static PARK: Cell<Option<bool>> = const { Cell::new(None) };
     static PANEL: Cell<HWND> = Cell::new(HWND::default());
+    static QUIT_POPUP: Cell<HWND> = Cell::new(HWND::default());
+    static QUIT_HOVER: Cell<bool> = const { Cell::new(false) };
     static DRAG: Cell<i32> = const { Cell::new(0) };
     static SAVE: Cell<bool> = const { Cell::new(false) };
     static MOVE: Cell<Option<(i32, POINT, RECT)>> = const { Cell::new(None) };
-    static WHEEL: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
 
 fn file() -> Option<std::path::PathBuf> {
@@ -111,6 +132,160 @@ unsafe fn position(h: HWND, r: RECT) {
         r.bottom - r.top,
         SWP_NOACTIVATE | SWP_NOZORDER,
     );
+}
+
+unsafe extern "system" fn quit_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match m {
+        WM_DESTROY => {
+            QUIT_POPUP.set(HWND::default());
+            QUIT_HOVER.set(false);
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            let _ = DestroyWindow(h);
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (w.0 & 0xFFFF) == WA_INACTIVE as usize {
+                let _ = DestroyWindow(h);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if w.0 == 27 {
+                let _ = DestroyWindow(h);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !QUIT_HOVER.replace(true) {
+                let _ = InvalidateRect(h, None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            SHOULD_QUIT.store(true, Ordering::SeqCst);
+            let _ = DestroyWindow(h);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SIZE => {
+            let width = l.0 as u16 as i32;
+            let ht = (l.0 >> 16) as u16 as i32;
+            if width > 0 && ht > 0 {
+                let d = px(12, zoom(bounds(h)));
+                let _ = SetWindowRgn(h, CreateRoundRectRgn(0, 0, width + 1, ht + 1, d, d), true);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let screen = BeginPaint(h, &mut ps);
+            let r = bounds(h);
+            let width = (r.right - r.left).max(1);
+            let height = (r.bottom - r.top).max(1);
+            let z = zoom(r);
+            if let Ok(mut buf) = LayeredBuffer::new(width as u32, height as u32) {
+                buf.pixmap.fill(Color::from_rgba8(24, 24, 24, 255));
+                let bg = if QUIT_HOVER.get() { 48 } else { 32 };
+                shape(
+                    &mut buf.pixmap,
+                    4. * z,
+                    4. * z,
+                    width as f32 - 8. * z,
+                    height as f32 - 8. * z,
+                    6. * z,
+                    bg,
+                );
+                buf.blit_pixmap_to_dib();
+                SetBkMode(buf.hdc, TRANSPARENT);
+                let font = CreateFontW(
+                    -px(14, z),
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    4,
+                    0,
+                    windows::core::w!("Microsoft YaHei UI"),
+                );
+                let old = SelectObject(buf.hdc, font);
+                SetTextColor(buf.hdc, COLORREF(0xF2F2F2));
+                let mut pos = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                DrawTextW(
+                    buf.hdc,
+                    &mut "退出程序".encode_utf16().collect::<Vec<_>>(),
+                    &mut pos,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                );
+                SelectObject(buf.hdc, old);
+                let _ = DeleteObject(font);
+                let _ = BitBlt(screen, 0, 0, width, height, buf.hdc, 0, 0, SRCCOPY);
+            }
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+/// Tray right-click: opens a minimal dark rounded popup with only `退出程序`.
+pub(super) fn open_quit_popup() {
+    unsafe {
+        close_quit_popup();
+        let class = windows::core::w!("PawStepTrayQuitPopup");
+        let instance = HINSTANCE(GetModuleHandleW(None).unwrap_or_default().0);
+        RegisterClassW(&WNDCLASSW {
+            hInstance: instance,
+            lpszClassName: class,
+            lpfnWndProc: Some(quit_proc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..Default::default()
+        });
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let z = query_dpi_scale_at(p.x, p.y);
+        let w = px(QUIT_W, z);
+        let ht = px(QUIT_H, z);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info);
+        let rc = info.rcWork;
+        let left = (p.x - w / 2).clamp(rc.left + 4, (rc.right - w - 4).max(rc.left + 4));
+        let top = (p.y - ht - px(8, z)).clamp(rc.top + 4, (rc.bottom - ht - 4).max(rc.top + 4));
+        if let Ok(h) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            class,
+            windows::core::w!("PawStep"),
+            WS_POPUP,
+            left,
+            top,
+            w,
+            ht,
+            None,
+            None,
+            instance,
+            None,
+        ) {
+            QUIT_POPUP.set(h);
+            QUIT_HOVER.set(false);
+            let _ = ShowWindow(h, SW_SHOW);
+            let _ = SetForegroundWindow(h);
+        }
+    }
 }
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -220,6 +395,7 @@ pub(super) fn open(app: &WinApp) {
         RegisterClassW(&WNDCLASSW {
             style: CS_DBLCLKS,
             hInstance: instance,
+            hIcon: app.tray_icon,
             lpszClassName: class,
             lpfnWndProc: Some(proc),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
@@ -240,7 +416,7 @@ pub(super) fn open(app: &WinApp) {
             _ => fit(p.x - px(PANEL_W / 2, z), p.y - px(PANEL_H, z), PANEL_W, PANEL_H),
         };
         if let Ok(h) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            WS_EX_TOPMOST,
             class,
             windows::core::w!("PawStep 设置"),
             WS_POPUP,
@@ -253,6 +429,9 @@ pub(super) fn open(app: &WinApp) {
             instance,
             None,
         ) {
+            // Sync taskbar & window icon with the original black-cat icon.
+            let _ = SendMessageW(h, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(app.tray_icon.0 as isize));
+            let _ = SendMessageW(h, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(app.tray_icon.0 as isize));
             PANEL.set(h);
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
@@ -311,7 +490,6 @@ unsafe fn draw_page(width: i32, height: i32, a: &WinApp) -> Result<LayeredBuffer
     let sy = height as f32 / PANEL_H as f32;
     let z = sx.min(sy);
 
-    // Base background & left sidebar panel
     buf.pixmap.fill(Color::from_rgba8(16, 16, 16, 255));
     shape(&mut buf.pixmap, 0., 0., 132. * sx, height as f32, 0., 21);
     shape(&mut buf.pixmap, 132. * sx, 0., (1. * sx).max(1.), height as f32, 0., 38);
@@ -321,7 +499,7 @@ unsafe fn draw_page(width: i32, height: i32, a: &WinApp) -> Result<LayeredBuffer
         labels.push((x, y, s.to_owned(), c, size, weight))
     };
 
-    // Brand mark in sidebar header
+    // Original black-cat brand icon in sidebar header
     let mark = render_tray_icon(px(28, z).max(1) as u32);
     buf.pixmap.draw_pixmap(
         px(16, sx),
@@ -333,7 +511,6 @@ unsafe fn draw_page(width: i32, height: i32, a: &WinApp) -> Result<LayeredBuffer
     );
     text(52, 30, "PawStep", 245, 15, 600);
 
-    // 6 Sidebar navigation pills
     let active_page = pages::PAGE.get();
     for (i, name) in pages::NAV_ITEMS.iter().enumerate() {
         let y = 72 + i as i32 * 44;
@@ -352,11 +529,9 @@ unsafe fn draw_page(width: i32, height: i32, a: &WinApp) -> Result<LayeredBuffer
         );
     }
 
-    // Sidebar bottom: quit button
     shape(&mut buf.pixmap, 12. * sx, 430. * sy, 108. * sx, 34. * sy, 8. * z, 34);
     text(36, 447, "退出程序", 205, 13, 500);
 
-    // Right header title + status pill + close X
     text(152, 28, pages::NAV_ITEMS[active_page], 245, 17, 600);
     let status_txt = if a.paused {
         "已隐藏"
@@ -390,15 +565,13 @@ unsafe fn draw_page(width: i32, height: i32, a: &WinApp) -> Result<LayeredBuffer
         None,
     );
 
-    // Main category content
     pages::draw_content(&mut buf.pixmap, a, sx, sy, &mut text);
 
-    // Fixed right footer bar
     if active_page > 0 {
         shape(&mut buf.pixmap, 148. * sx, 430. * sy, 124. * sx, 34. * sy, 8. * z, 34);
         text(168, 447, "恢复本页默认", 200, 13, 500);
     } else {
-        text(152, 447, "左键轻拍小猫可随机互动，右键打开本面板", 132, 12, 400);
+        text(152, 447, "左键单击小猫互动 · 按住可纯移动位置", 132, 12, 400);
     }
     shape(&mut buf.pixmap, 456. * sx, 430. * sy, 88. * sx, 34. * sy, 8. * z, 245);
     text(485, 447, "关闭", 16, 14, 600);
@@ -465,17 +638,6 @@ fn resize(mut r: RECT, edges: i32, dx: i32, dy: i32, z: f32) -> RECT {
     r
 }
 
-fn toggle_follow(a: &mut WinApp) {
-    a.cancel_drag();
-    a.config.lazy = !a.config.lazy;
-    a.controller.reset_gestures();
-    if !a.duty.active() {
-        a.chase.reset(a.controller.aim());
-    }
-    a.config.save();
-    redraw();
-}
-
 pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
     unsafe {
         if SAVE.replace(false) {
@@ -497,12 +659,7 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
         }
         if !matches!(
             m.message,
-            WM_LBUTTONDOWN
-                | WM_LBUTTONDBLCLK
-                | WM_LBUTTONUP
-                | WM_MOUSEMOVE
-                | WM_MOUSEWHEEL
-                | WM_KEYDOWN
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP | WM_MOUSEMOVE | WM_KEYDOWN
         ) {
             return false;
         }
@@ -513,12 +670,8 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
         let r = bounds(h);
         let w = (r.right - r.left).max(1);
         let ht = (r.bottom - r.top).max(1);
-        let mut mx = m.lParam.0 as i16 as i32;
-        let mut my = (m.lParam.0 >> 16) as i16 as i32;
-        if m.message == WM_MOUSEWHEEL {
-            mx -= r.left;
-            my -= r.top;
-        }
+        let mx = m.lParam.0 as i16 as i32;
+        let my = (m.lParam.0 >> 16) as i16 as i32;
         let x = px(mx, PANEL_W as f32 / w as f32);
         let y = px(my, PANEL_H as f32 / ht as f32);
         let p = POINT {
@@ -574,7 +727,6 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
             return true;
         }
 
-        // Sidebar hover
         if m.message == WM_MOUSEMOVE && DRAG.get() == 0 {
             let nav_hit = if (12..=120).contains(&x) && (72..=332).contains(&y) {
                 let idx = (y - 72) / 44;
@@ -593,43 +745,36 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
 
         let down = matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
 
-        // Close button (top-right X or footer 关闭)
         if down && (((512..=552).contains(&x) && y <= 50) || ((454..=546).contains(&x) && (428..=466).contains(&y))) {
             let _ = DestroyWindow(h);
             return true;
         }
 
-        // Reset current page button (footer left)
         if down && pages::PAGE.get() > 0 && (146..=274).contains(&x) && (428..=466).contains(&y) {
             pages::reset_current_page(a);
             redraw();
             return true;
         }
 
-        // Quit button (sidebar bottom)
         if down && (12..=120).contains(&x) && (428..=466).contains(&y) {
             a.handle_menu_command(CMD_QUIT);
             return true;
         }
 
-        // Sidebar navigation clicks
         if down && (12..=120).contains(&x) && (72..=332).contains(&y) {
             let idx = (y - 72) / 44;
             if (y - 72) % 44 <= 36 && idx < pages::NAV_ITEMS.len() as i32 {
                 pages::select(idx as usize);
-                WHEEL.set((0, 0));
                 return true;
             }
         }
 
-        // Double-click title bar resets window size to default 560x480
         if m.message == WM_LBUTTONDBLCLK && y < 54 && x < 512 {
             position(h, fit(r.left, r.top, PANEL_W, PANEL_H));
             remember(h);
             return true;
         }
 
-        // Drag window by border or header bar
         if m.message == WM_LBUTTONDOWN && (edge != 0 || (y < 54 && x < 512)) {
             MOVE.set(Some((edge, p, r)));
             let _ = SetCapture(h);
@@ -657,11 +802,11 @@ fn limits() {
 fn render_panel_pages_without_desktop_hooks() {
     unsafe {
         let mut app = WinApp::new(HWND::default(), HWND::default(), AppConfig::default()).unwrap();
-        app.duty.rest_key = duty::DEFAULT_REST_KEY;
-        app.duty.rest_hotkey_on = true;
-        app.duty.rest_bound = true;
+        app.duty.keys = duty::DEFAULT_KEYS;
+        app.duty.key_on = [true; 3];
+        app.duty.bound = [true; 3];
         app.duty.off = false;
-        app.config.volume = 72;
+        app.config.volume = 75;
         for mode in [WorkMode::Follow, WorkMode::Pet] {
             app.config.work_mode = mode;
             for page in 0..pages::NAV_ITEMS.len() {

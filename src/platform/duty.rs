@@ -1,4 +1,5 @@
 use super::*;
+use crate::pet::{Area, Point};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::{
     Foundation::BOOL,
@@ -21,9 +22,11 @@ pub(super) enum Phase {
     Demo,
 }
 
-/// Only global hotkey kept in PawStep: Pause / Resume duty (default `Ctrl+Alt+S`).
-pub(super) const DEFAULT_REST_KEY: u32 = 0x353;
-pub(super) const HOTKEY_REST_ID: i32 = 1;
+/// 3 Global Hotkeys:
+/// 0: Pause / Resume duty (`Ctrl+Alt+S`, id=1)
+/// 1: Follow / Desktop Pet (`Ctrl+Alt+D`, id=2)
+/// 2: Lazy / Sensitive follow (`Ctrl+Alt+L`, id=3)
+pub(super) const DEFAULT_KEYS: [u32; 3] = [0x353, 0x344, 0x34C];
 
 pub(super) struct Duty {
     pub off: bool,
@@ -34,9 +37,9 @@ pub(super) struct Duty {
     pub screen: u8,
     pub slot: u8,
     pub gap: i32,
-    pub rest_key: u32,
-    pub rest_hotkey_on: bool,
-    pub rest_bound: bool,
+    pub keys: [u32; 3],
+    pub key_on: [bool; 3],
+    pub bound: [bool; 3],
     pub capture_ok: bool,
     pub note: String,
     pub anchor: (f32, f32),
@@ -56,9 +59,9 @@ impl Duty {
             screen: 0,
             slot: 8,
             gap: 16,
-            rest_key: DEFAULT_REST_KEY,
-            rest_hotkey_on: true,
-            rest_bound: false,
+            keys: DEFAULT_KEYS,
+            key_on: [true; 3],
+            bound: [false; 3],
             capture_ok: true,
             note: String::new(),
             anchor: query_cursor_pos(),
@@ -82,15 +85,21 @@ impl Duty {
                         "screen" => d.screen = n.min(2) as u8,
                         "slot" => d.slot = n.min(8) as u8,
                         "gap" => d.gap = n.min(100) as i32,
-                        "rest_key" => d.rest_key = n & 4095,
-                        "rest_hotkey_on" => d.rest_hotkey_on = n != 0,
+                        "rest_key" => d.keys[0] = n & 4095,
+                        "mode_key" => d.keys[1] = n & 4095,
+                        "style_key" => d.keys[2] = n & 4095,
+                        "rest_hotkey_on" => d.key_on[0] = n != 0,
+                        "mode_hotkey_on" => d.key_on[1] = n != 0,
+                        "style_hotkey_on" => d.key_on[2] = n != 0,
                         _ => {}
                     }
                 }
             }
         }
-        if d.rest_key == 0 {
-            d.rest_hotkey_on = false;
+        for i in 0..3 {
+            if d.keys[i] == 0 {
+                d.key_on[i] = false;
+            }
         }
         d.off &= d.remember;
         d
@@ -105,7 +114,8 @@ impl Duty {
                 concat!(
                     "remember={}\noff={}\nanimate={}\nexclude={}\n",
                     "screen={}\nslot={}\ngap={}\n",
-                    "rest_key={}\nrest_hotkey_on={}\n"
+                    "rest_key={}\nmode_key={}\nstyle_key={}\n",
+                    "rest_hotkey_on={}\nmode_hotkey_on={}\nstyle_hotkey_on={}\n"
                 ),
                 self.remember as u8,
                 (self.off && self.remember) as u8,
@@ -114,8 +124,12 @@ impl Duty {
                 self.screen,
                 self.slot,
                 self.gap,
-                self.rest_key,
-                self.rest_hotkey_on as u8,
+                self.keys[0],
+                self.keys[1],
+                self.keys[2],
+                self.key_on[0] as u8,
+                self.key_on[1] as u8,
+                self.key_on[2] as u8,
             );
             let _ = std::fs::write(p.with_file_name("duty.ini"), data);
         }
@@ -201,8 +215,7 @@ fn point(d: &Duty, scale: f32) -> (f32, f32) {
     )
 }
 
-pub(super) fn work_areas(mode: u8, anchor: (f32, f32)) -> Vec<crate::contracts::Area> {
-    use crate::contracts::{Area, Point};
+pub(super) fn work_areas(mode: u8, anchor: (f32, f32)) -> Vec<Area> {
     let mut v: Vec<MONITORINFO> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
@@ -259,58 +272,68 @@ impl WinApp {
         };
     }
 
-    pub(super) fn bind_rest_hotkey(&mut self, key: u32, enabled: bool) -> bool {
-        let old_key = self.duty.rest_key;
-        let was_bound = self.duty.rest_bound;
+    pub(super) fn bind_hotkey(&mut self, i: usize, key: u32, enabled: bool) -> bool {
+        if i >= DEFAULT_KEYS.len() {
+            return false;
+        }
+        let id = i as i32 + 1;
+        let old_key = self.duty.keys[i];
+        let was_bound = self.duty.bound[i];
         if self.hwnd.is_invalid() {
-            self.duty.rest_key = key;
-            self.duty.rest_hotkey_on = enabled && key != 0;
-            self.duty.rest_bound = enabled && key != 0;
+            self.duty.keys[i] = key;
+            self.duty.key_on[i] = enabled && key != 0;
+            self.duty.bound[i] = enabled && key != 0;
             return true;
         }
         unsafe {
             if was_bound {
-                let _ = UnregisterHotKey(self.hwnd, HOTKEY_REST_ID);
+                let _ = UnregisterHotKey(self.hwnd, id);
             }
             let register = |n: u32| {
                 RegisterHotKey(
                     self.hwnd,
-                    HOTKEY_REST_ID,
+                    id,
                     HOT_KEY_MODIFIERS(n >> 8) | MOD_NOREPEAT,
                     n & 255,
                 )
                 .is_ok()
             };
             if !enabled || key == 0 {
-                self.duty.rest_bound = false;
-                self.duty.rest_hotkey_on = false;
+                self.duty.bound[i] = false;
+                self.duty.key_on[i] = false;
                 if key != 0 {
-                    self.duty.rest_key = key;
+                    self.duty.keys[i] = key;
                 }
                 self.duty.note.clear();
                 return true;
             }
-            if !register(key) {
-                self.duty.rest_bound = was_bound && old_key != 0 && register(old_key);
+            let dup = self
+                .duty
+                .keys
+                .iter()
+                .enumerate()
+                .any(|(j, &v)| j != i && self.duty.key_on[j] && v == key);
+            if dup || !register(key) {
+                self.duty.bound[i] = was_bound && old_key != 0 && register(old_key);
                 self.duty.note = "快捷键冲突，请换一个组合".into();
                 return false;
             }
-            self.duty.rest_key = key;
-            self.duty.rest_hotkey_on = true;
-            self.duty.rest_bound = true;
+            self.duty.keys[i] = key;
+            self.duty.key_on[i] = true;
+            self.duty.bound[i] = true;
             self.duty.note = "已保存".into();
             true
         }
     }
 
     pub(super) fn check_destination(&mut self) {
-        if self.duty.destination != point(&self.duty, self.config.active_scale()) {
+        if self.duty.destination != point(&self.duty, self.config.scale) {
             self.begin_trip(true);
         }
     }
 
     pub(super) fn relocate(&mut self) {
-        self.duty.destination = point(&self.duty, self.config.active_scale());
+        self.duty.destination = point(&self.duty, self.config.scale);
         if self.duty.off {
             self.begin_trip(true);
         }
@@ -328,7 +351,7 @@ impl WinApp {
         self.render_due = 0.;
         self.duty.off = off;
         if off {
-            self.duty.destination = point(&self.duty, self.config.active_scale());
+            self.duty.destination = point(&self.duty, self.config.scale);
             self.duty.phase(Phase::Out);
         } else {
             self.controller.trigger(ClipId::Wake);
@@ -406,7 +429,7 @@ impl WinApp {
                     self.controller.reset_for_trip();
                     self.controller.clear_modal_frozen_action(ClipId::Idle);
                     let cur = self.controller.root_screen();
-                    self.pet.sync_position(crate::contracts::Point { x: cur.0, y: cur.1 });
+                    self.pet.sync_position(Point { x: cur.0, y: cur.1 });
                     self.duty.phase(Phase::Work);
                     self.sync_cursor_replacement();
                     self.audio.set_enabled(self.config.sound_enabled);
@@ -425,7 +448,7 @@ impl WinApp {
                 self.controller.drop_grab();
                 if self.config.work_mode == WorkMode::Pet {
                     let cur = self.controller.root_screen();
-                    self.pet.sync_position(crate::contracts::Point { x: cur.0, y: cur.1 });
+                    self.pet.sync_position(Point { x: cur.0, y: cur.1 });
                     self.duty.phase(Phase::Work);
                     self.sync_cursor_replacement();
                     self.audio.set_enabled(self.config.sound_enabled);

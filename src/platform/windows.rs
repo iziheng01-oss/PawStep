@@ -17,15 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS,
     ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
-};
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
@@ -37,7 +30,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_LBUTTON, VK_MENU,
+    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_LBUTTON,
+    VK_MENU,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -61,17 +55,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPI_SETCURSORS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-      ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_DESTROY,
+      ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
     WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::clips::ClipId;
 use crate::config::{AppConfig, CursorMode, WorkMode};
-use crate::contracts::{Point, World};
 use crate::controller::{CatController, ControllerEvent, PawSide};
+use crate::pet::{Area, Point};
 use crate::render::{
     draw_away_dot_centered, draw_click_ripples, render_tray_icon, CatRenderer, ClickRipple,
     DrawOpts, ANCHOR_X, ANCHOR_Y, CANVAS_H, CANVAS_W,
@@ -83,7 +77,9 @@ use crate::sound::{AudioCategory, AudioEngine, LoopId, SfxId};
 const BASE_RENDER_SCALE: f32 = 1.16;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
-static REST_KEY:AtomicBool=AtomicBool::new(false);
+static REST_KEY: AtomicBool = AtomicBool::new(false);
+static MODE_KEY: AtomicBool = AtomicBool::new(false);
+static STYLE_KEY: AtomicBool = AtomicBool::new(false);
 #[path="duty.rs"] mod duty;
 use duty::{Duty,Phase};
 
@@ -125,9 +121,8 @@ const CMD_QUIT: u32 = 999;
 
 /// Lock-free flags bridged between `wnd_proc` and the main loop.
 static CURSOR_REPLACED: AtomicBool = AtomicBool::new(false);
-static OPEN_SETTINGS:AtomicBool=AtomicBool::new(false);
-static PENDING_TRAY_MENU: AtomicBool = AtomicBool::new(false);
-static PENDING_TOGGLE_PAUSE: AtomicBool = AtomicBool::new(false);
+static TOGGLE_PANEL: AtomicBool = AtomicBool::new(false);
+static OPEN_QUIT_POPUP: AtomicBool = AtomicBool::new(false);
 static PENDING_RECREATE_TRAY: AtomicBool = AtomicBool::new(false);
 static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -427,96 +422,6 @@ impl Drop for LayeredBuffer {
     }
 }
 
-/// Watches Windows master volume and distinguishes Volume Up (loud MEOW!) vs Down/Mute (soft MEOW).
-/// Tracks endpoint device ID so switching headphones/speakers re-baselines without a spurious MEOW.
-struct VolumeWatcher {
-    enumerator: Option<IMMDeviceEnumerator>,
-    endpoint: Option<IAudioEndpointVolume>,
-    device_id: Option<String>,
-    last_vol: Option<f32>,
-    last_mute: Option<bool>,
-    recheck_ticks: u32,
-}
-
-impl VolumeWatcher {
-    fn new() -> Self {
-        let mut w = Self {
-            enumerator: None,
-            endpoint: None,
-            device_id: None,
-            last_vol: None,
-            last_mute: None,
-            recheck_ticks: 0,
-        };
-        w.acquire_endpoint();
-        w
-    }
-
-    fn acquire_endpoint(&mut self) {
-        unsafe {
-            if self.enumerator.is_none() {
-                self.enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
-            }
-            let Some(en) = self.enumerator.as_ref() else {
-                self.endpoint = None;
-                return;
-            };
-            let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-                self.endpoint = None;
-                return;
-            };
-            let new_id = dev.GetId().ok().map(|pw| {
-                let s = pw.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pw.0 as *const _));
-                s
-            });
-            if new_id.is_some() && new_id == self.device_id && self.endpoint.is_some() {
-                return;
-            }
-            if let Ok(vol) = dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
-                if self.device_id != new_id {
-                    self.device_id = new_id;
-                    self.last_vol = None;
-                    self.last_mute = None;
-                }
-                self.endpoint = Some(vol);
-                return;
-            }
-            self.endpoint = None;
-        }
-    }
-
-    fn poll_change(&mut self) -> Option<f32> {
-        self.recheck_ticks = self.recheck_ticks.wrapping_add(1);
-        if self.endpoint.is_none() || self.recheck_ticks % 25 == 0 {
-            self.acquire_endpoint();
-        }
-        let ep = self.endpoint.as_ref()?;
-        unsafe {
-            let Ok(v) = ep.GetMasterVolumeLevelScalar() else {
-                self.endpoint = None;
-                return None;
-            };
-            let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
-            let res = match (self.last_vol, self.last_mute) {
-                (Some(pv), Some(pm)) => {
-                    if m != pm {
-                        Some(if m { 0.0 } else { 1.0 })
-                    } else if (v - pv).abs() > 0.006 {
-                        Some(if v > pv { 1.0 } else { 0.0 })
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            self.last_vol = Some(v);
-            self.last_mute = Some(m);
-            res
-        }
-    }
-}
-
 #[path="chase.rs"]
 mod chase;
 #[path="pet_mode.rs"]
@@ -525,7 +430,7 @@ struct WinApp {
     duty:Duty,
     chase:chase::Chase,
     pet: pet_mode::PetRuntime,
-    pet_areas: Vec<crate::contracts::Area>,
+    pet_areas: Vec<Area>,
     pet_screen_anchor: (f32, f32),
     hit_active: bool,
     win_origin: (i32, i32),
@@ -546,7 +451,6 @@ struct WinApp {
     tray_icon: HICON,
     dot_position: (i32,i32), dot_cache: Option<(u32,u8,u32)>,
     hidden_cursor_template: Option<HICON>,
-    volume: VolumeWatcher,
     start_instant: Instant,
     sleep_since_ms: f64,
     frame_counter: u64,
@@ -570,7 +474,7 @@ impl WinApp {
     fn new(hwnd: HWND, away_hwnd: HWND, config: AppConfig) -> Result<Self, String> {
         let (sx, sy) = query_cursor_pos();
         let dpi_scale = query_dpi_scale_at(sx as i32, sy as i32);
-        let total_scale = (config.active_scale() * dpi_scale * BASE_RENDER_SCALE).clamp(0.55, 4.5);
+        let total_scale = (config.scale * dpi_scale * BASE_RENDER_SCALE).clamp(0.55, 4.5);
         let px_w = (CANVAS_W * total_scale).ceil().max(96.0) as u32 + 2;
         let px_h = (CANVAS_H * total_scale).ceil().max(96.0) as u32 + 2;
         let away_dim = away_buffer_dim(dpi_scale);
@@ -616,7 +520,6 @@ impl WinApp {
             tray_icon,
             dot_position:(0,0), dot_cache: None,
             hidden_cursor_template,
-            volume: VolumeWatcher::new(),
             start_instant: Instant::now(),
             sleep_since_ms: -1e9,
             frame_counter: 0,
@@ -644,14 +547,16 @@ impl WinApp {
         app.sync_audio_mix();
         app.ensure_tray_icon();
         app.set_capture();
-        app.bind_rest_hotkey(app.duty.rest_key, app.duty.rest_hotkey_on);
+        for i in 0..duty::DEFAULT_KEYS.len() {
+            app.bind_hotkey(i, app.duty.keys[i], app.duty.key_on[i]);
+        }
         if app.duty.off{app.begin_trip(true);}
         app.sync_cursor_replacement();
         Ok(app)
     }
 
     fn total_scale(&self) -> f32 {
-        (self.config.active_scale() * self.dpi_scale * BASE_RENDER_SCALE).clamp(0.55, 4.5)
+        (self.config.scale * self.dpi_scale * BASE_RENDER_SCALE).clamp(0.55, 4.5)
     }
 
     fn now_ms(&self) -> f64 {
@@ -821,30 +726,6 @@ impl WinApp {
         }
     }
 
-    fn pet_world_from<'a>(
-        areas: &'a [crate::contracts::Area],
-        now_ms: f64,
-        dt: f32,
-        scale: f32,
-        cur: (f32, f32),
-        pointer: (f32, f32),
-        rest: (f32, f32),
-    ) -> World<'a> {
-        World {
-            now: now_ms / 1000.0,
-            dt,
-            scale,
-            center: Point { x: cur.0, y: cur.1 },
-            pointer: Point { x: pointer.0, y: pointer.1 },
-            areas,
-            footprint: Point {
-                x: 42.0 * scale,
-                y: 38.0 * scale,
-            },
-            rest: Point { x: rest.0, y: rest.1 },
-        }
-    }
-
     pub(super) fn sync_audio_mix(&self) {
         self.audio.set_enabled(self.config.sound_enabled && !self.duty.off);
         self.audio.set_volume(self.config.volume);
@@ -858,44 +739,30 @@ impl WinApp {
         self.pet_areas = duty::work_areas(self.config.pet_screens, self.pet_screen_anchor);
     }
 
-    pub(super) fn move_pet_to_cursor_screen(&mut self) {
-        let ptr = query_cursor_pos();
-        self.pet_screen_anchor = ptr;
-        self.refresh_pet_areas();
-        let target = if let Some(a) = self.pet_areas.first() {
-            let lo_x = a.min.x + 60.0;
-            let hi_x = (a.max.x - 60.0).max(lo_x);
-            let lo_y = a.min.y + 60.0;
-            let hi_y = (a.max.y - 60.0).max(lo_y);
-            Point {
-                x: ptr.0.clamp(lo_x, hi_x),
-                y: ptr.1.clamp(lo_y, hi_y),
-            }
-        } else {
-            Point { x: ptr.0, y: ptr.1 }
-        };
-        let now_ms = self.now_ms();
-        self.pet.sync_position(target);
-        self.controller.sync_cursor_silent(target.x, target.y, now_ms);
-        self.render_due = 0.;
-    }
-
     pub(super) fn cancel_pet_interaction(&mut self) {
-        let ptr = query_cursor_pos();
-        let w = Self::pet_world_from(
-            &self.pet_areas,
-            self.now_ms(),
-            0.0,
-            self.total_scale(),
-            self.controller.root_screen(),
-            ptr,
-            self.duty.destination,
-        );
-        self.pet.cancel(w, &self.config);
+        if self.pet.is_capturing() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        self.pet.cancel();
         self.set_interactive_window(false);
         if let Ok(mut q) = PET_QUEUE.lock() {
             q.clear();
         }
+    }
+
+    pub(super) fn toggle_follow_style(&mut self) {
+        self.cancel_drag();
+        self.config.lazy = !self.config.lazy;
+        if self.config.work_mode == WorkMode::Follow {
+            self.controller.reset_gestures();
+            if !self.duty.active() {
+                self.chase.reset(self.controller.aim());
+            }
+        }
+        self.config.save();
+        panel::redraw();
     }
 
     pub(super) fn toggle_work_mode(&mut self) {
@@ -926,7 +793,6 @@ impl WinApp {
 
     fn process_queued_mouse_events(&mut self) {
         if self.config.work_mode == WorkMode::Pet {
-            // Desktop pet ignores unrelated global clicks and handles direct window input only.
             if let Ok(mut q) = MOUSE_QUEUE.lock() {
                 q.clear();
             }
@@ -944,21 +810,22 @@ impl WinApp {
             }
             let now_ms = self.now_ms();
             let scale = self.total_scale();
-            let ptr = query_cursor_pos();
+            let dpi = self.dpi_scale;
+            let fp = Point {
+                x: 42.0 * scale,
+                y: 38.0 * scale,
+            };
             self.render_due = 0.;
             for ev in pet_events {
-                let cur = self.controller.root_screen();
-                let w = Self::pet_world_from(
+                self.pet.handle_input(
+                    ev,
                     &self.pet_areas,
+                    fp,
+                    dpi,
+                    &self.config,
+                    &mut self.controller,
                     now_ms,
-                    0.0,
-                    scale,
-                    cur,
-                    ptr,
-                    self.duty.destination,
                 );
-                self.pet
-                    .handle_input(ev, w, &self.config, &mut self.controller, now_ms);
             }
             return;
         }
@@ -1118,34 +985,30 @@ impl WinApp {
         let is_pet_active = self.config.work_mode == WorkMode::Pet && !self.duty.active();
         let pet_out = if is_pet_active {
             self.set_away_visibility(false);
-            if self.frame_counter % 9 == 0 && self.config.system_volume_meow {
-                if let Some(loud) = self.volume.poll_change() {
-                    self.controller.meow(loud);
-                }
-            }
             let alt_down = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
-            let hit_body = pet_mode::hit_test_pixmap(&self.buffer.pixmap, self.win_origin, (cx, cy), self.total_scale());
-            let want_interactive = !self.config.pet_click_through && hit_body && !alt_down;
+            let scale = self.total_scale();
+            let hit_body =
+                pet_mode::hit_test_pixmap(&self.buffer.pixmap, self.win_origin, (cx, cy), scale);
+            let want_interactive =
+                !self.config.pet_click_through && (self.pet.is_capturing() || (hit_body && !alt_down));
             self.set_interactive_window(want_interactive);
 
-            let scale = self.total_scale();
-            let cur = self.controller.root_screen();
-            let w = Self::pet_world_from(
+            let fp = Point {
+                x: 42.0 * scale,
+                y: 38.0 * scale,
+            };
+            let res = self.pet.step(
                 &self.pet_areas,
-                now_ms,
-                dt,
+                fp,
                 scale,
-                cur,
-                (cx, cy),
-                self.duty.destination,
+                &self.config,
+                &mut self.controller,
+                dt,
+                now_ms,
             );
-            let res = self.pet.step(w, &self.config, &mut self.controller, hit_body, dt, now_ms);
             if let Some(loud) = res.meow_loud {
                 let voice_rate = self.config.coat.palette().voice_rate;
                 self.audio.play_meow(loud, voice_rate);
-            }
-            if let Some(both) = res.pat_both {
-                self.audio.play_pat(both);
             }
             Some(res)
         } else {
@@ -1159,12 +1022,6 @@ impl WinApp {
                 if busy != self.system_busy {
                     self.system_busy = busy;
                     self.controller.set_loading(busy);
-                }
-            }
-
-            if self.frame_counter % 9 == 0 && self.config.system_volume_meow {
-                if let Some(loud) = self.volume.poll_change() {
-                    self.controller.meow(loud);
                 }
             }
 
@@ -1280,11 +1137,15 @@ impl WinApp {
         }
         if self.duty.phase==Phase::Sleep && !self.duty.animate && self.render_due>0. {return;}
         let hz=if self.duty.phase==Phase::Sleep{10.}else if is_pet_active {
-            match draw_state {
-                ClipId::Sleep if self.controller.sleep_settled() => 10.,
-                ClipId::Sit | ClipId::Idle => 24.,
-                ClipId::Walk => 60.,
-                _ => 0.,
+            if pet_out.map(|p| p.dragging).unwrap_or(false) {
+                0.
+            } else {
+                match draw_state {
+                    ClipId::Sleep if self.controller.sleep_settled() => 10.,
+                    ClipId::Sit | ClipId::Idle => 24.,
+                    ClipId::Walk => 60.,
+                    _ => 0.,
+                }
             }
         } else if !self.duty.active() && self.config.lazy && self.config.economy && self.ripples.is_empty() && self.controller.flourish==0. {
             match draw_state {ClipId::Sleep if self.controller.sleep_settled()=>12.,ClipId::Sit=>20.,ClipId::Idle=>30.,ClipId::Walk=>60.,_=>0.}
@@ -1514,7 +1375,7 @@ impl WinApp {
     }
 
     fn set_scale(&mut self, scale: f32) {
-        *self.config.active_scale_mut() = scale;
+        self.config.scale = scale;
         self.config.save();
         self.ensure_buffer_size();
     }
@@ -1673,10 +1534,21 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             }
             app.poll_tray_retry();
 
-            if PENDING_TOGGLE_PAUSE.swap(false,Ordering::SeqCst){app.handle_menu_command(CMD_TOGGLE_PAUSE);}
-            if REST_KEY.swap(false,Ordering::SeqCst){app.toggle_duty();}
-            if OPEN_SETTINGS.swap(false,Ordering::Relaxed){panel::open(&app);}
-            if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst){panel::control(&app);}
+            if REST_KEY.swap(false, Ordering::SeqCst) {
+                app.toggle_duty();
+            }
+            if MODE_KEY.swap(false, Ordering::SeqCst) {
+                app.toggle_work_mode();
+            }
+            if STYLE_KEY.swap(false, Ordering::SeqCst) {
+                app.toggle_follow_style();
+            }
+            if TOGGLE_PANEL.swap(false, Ordering::SeqCst) {
+                panel::toggle(&app);
+            }
+            if OPEN_QUIT_POPUP.swap(false, Ordering::SeqCst) {
+                panel::open_quit_popup();
+            }
 
             app.process_queued_mouse_events();
 
@@ -1720,9 +1592,11 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             }
         }
 
-        // Clean shutdown order: unhook mouse hook, unregister hotkey & remove tray icon WHILE hwnd is still valid
+        // Clean shutdown order: unhook mouse hook, unregister hotkeys & remove tray icon WHILE hwnd is still valid
         drop(_mouse_hook);
-        let _ = UnregisterHotKey(hwnd, duty::HOTKEY_REST_ID);
+        for id in 1..=duty::DEFAULT_KEYS.len() as i32 {
+            let _ = UnregisterHotKey(hwnd, id);
+        }
         drop(app);
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
@@ -1822,8 +1696,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TRAYICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event==WM_LBUTTONUP {OPEN_SETTINGS.store(true,Ordering::Relaxed);} else if event==WM_RBUTTONUP {
-                PENDING_TRAY_MENU.store(true, Ordering::SeqCst);
+            if event == WM_LBUTTONUP {
+                TOGGLE_PANEL.store(true, Ordering::SeqCst);
+            } else if event == WM_RBUTTONUP {
+                OPEN_QUIT_POPUP.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }
@@ -1832,32 +1708,44 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(1)
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            let _ = SetCapture(hwnd);
             let (x, y) = query_cursor_pos();
             if let Ok(mut q) = PET_QUEUE.lock() {
-                if q.len() < 32 {
-                    q.push(pet_mode::PetInput::Tap(Point { x, y }));
+                if q.len() < 64 {
+                    q.push(pet_mode::PetInput::LeftDown(Point { x, y }));
                 }
             }
             LRESULT(0)
         }
-        WM_RBUTTONUP => {
-            PENDING_TRAY_MENU.store(true, Ordering::SeqCst);
+        WM_MOUSEMOVE => {
+            let (x, y) = query_cursor_pos();
+            if let Ok(mut q) = PET_QUEUE.lock() {
+                if q.len() < 64 {
+                    q.push(pet_mode::PetInput::LeftMove(Point { x, y }));
+                }
+            }
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
-            let delta = (wparam.0 >> 16) as i16 as i32;
-            if delta != 0 {
-                if let Ok(mut q) = PET_QUEUE.lock() {
-                    if q.len() < 64 {
-                        q.push(pet_mode::PetInput::Wheel(delta));
-                    }
-                }
+        WM_LBUTTONUP => {
+            let _ = ReleaseCapture();
+            let (x, y) = query_cursor_pos();
+            if let Ok(mut q) = PET_QUEUE.lock() {
+                q.push(pet_mode::PetInput::LeftUp(Point { x, y }));
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            if let Ok(mut q) = PET_QUEUE.lock() {
+                q.push(pet_mode::PetInput::Cancel);
             }
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wparam.0 == duty::HOTKEY_REST_ID as usize {
-                REST_KEY.store(true, Ordering::SeqCst);
+            match wparam.0 {
+                1 => REST_KEY.store(true, Ordering::SeqCst),
+                2 => MODE_KEY.store(true, Ordering::SeqCst),
+                3 => STYLE_KEY.store(true, Ordering::SeqCst),
+                _ => {}
             }
             LRESULT(0)
         }
@@ -2265,16 +2153,7 @@ mod win_tests {
             let _ = DestroyIcon(icon32);
         }
 
-        // 5. Live COM VolumeWatcher acquisition & stability (must not spuriously report change)
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let mut vw = VolumeWatcher::new();
-            assert!(vw.poll_change().is_none(), "initial baseline poll must not emit meow");
-            assert!(vw.poll_change().is_none(), "unchanged volume must not emit meow");
-            CoUninitialize();
-        }
-
-        // 6. TaskbarCreated message registration returns valid system range (0xC000..=0xFFFF)
+        // 5. TaskbarCreated message registration returns valid system range (0xC000..=0xFFFF)
         unsafe {
             let msg_id = RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()));
             assert!(

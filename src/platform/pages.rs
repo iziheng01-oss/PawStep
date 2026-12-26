@@ -3,7 +3,7 @@ use crate::sound::AudioCategory;
 
 thread_local! {
     pub(super) static PAGE: Cell<usize> = const { Cell::new(0) };
-    pub(super) static RECORDING_KEY: Cell<bool> = const { Cell::new(false) };
+    pub(super) static RECORDING_KEY: Cell<i32> = const { Cell::new(-1) };
     pub(super) static HOVER_ACT: Cell<i32> = const { Cell::new(-1) };
     pub(super) static HOVER_NAV: Cell<i32> = const { Cell::new(-1) };
 }
@@ -15,15 +15,17 @@ const ACTIONS: [&str; 13] = [
     "醒来",
 ];
 
+const HOTKEY_LABELS: [&str; 3] = ["暂停 / 营业", "跟随 / 桌宠", "慵懒 / 灵敏"];
+
 pub(super) fn select(i: usize) {
     PAGE.set(i.min(NAV_ITEMS.len() - 1));
-    RECORDING_KEY.set(false);
+    RECORDING_KEY.set(-1);
     HOVER_ACT.set(-1);
     redraw();
 }
 
 pub(super) fn cancel() {
-    RECORDING_KEY.set(false);
+    RECORDING_KEY.set(-1);
     HOVER_ACT.set(-1);
     HOVER_NAV.set(-1);
 }
@@ -46,22 +48,26 @@ pub(super) fn key_text(n: u32) -> String {
     s
 }
 
+/// Snaps a slider coordinate cleanly to `step`-unit increments (e.g. 5%).
+pub(super) fn slider_snap(x: i32, x0: i32, w: i32, lo: i32, hi: i32, step: i32) -> i32 {
+    let raw = lo + ((x - x0).clamp(0, w) * (hi - lo) + w / 2) / w;
+    let snapped = ((raw - lo + step / 2) / step) * step + lo;
+    snapped.clamp(lo, hi)
+}
+
 fn action_hit(x: i32, y: i32) -> i32 {
     if !(162..=528).contains(&x) || !(220..=398).contains(&y) {
         return -1;
     }
     let row = (y - 220) / 46;
-    if row < 0 || row > 3 {
-        return -1;
-    }
-    if (y - 220) % 46 > 40 {
+    if !(0..=3).contains(&row) || (y - 220) % 46 > 40 {
         return -1;
     }
     if row == 3 {
         return 12;
     }
     let col = (x - 162) / 93;
-    if col < 0 || col > 3 || (x - 162) % 93 > 87 {
+    if !(0..=3).contains(&col) || (x - 162) % 93 > 87 {
         return -1;
     }
     row * 4 + col
@@ -90,7 +96,17 @@ fn draw_toggle(pm: &mut Pixmap, cx: f32, cy: f32, sx: f32, sy: f32, z: f32, on: 
     );
 }
 
-fn draw_slider(pm: &mut Pixmap, x0: i32, w: i32, cy_log: i32, t: f32, sx: f32, sy: f32, z: f32, active: bool) {
+fn draw_slider(
+    pm: &mut Pixmap,
+    x0: i32,
+    w: i32,
+    cy_log: i32,
+    t: f32,
+    sx: f32,
+    sy: f32,
+    z: f32,
+    active: bool,
+) {
     let t = t.clamp(0.0, 1.0);
     let cy = cy_log as f32 * sy;
     shape(
@@ -124,10 +140,6 @@ fn draw_slider(pm: &mut Pixmap, x0: i32, w: i32, cy_log: i32, t: f32, sx: f32, s
     );
 }
 
-fn slider_value_from_x(x: i32, x0: i32, w: i32, lo: i32, hi: i32) -> i32 {
-    lo + ((x - x0).clamp(0, w) * (hi - lo) + w / 2) / w
-}
-
 pub(super) fn draw_content(
     pm: &mut Pixmap,
     a: &WinApp,
@@ -159,7 +171,6 @@ pub(super) fn draw_content(
         // 0: 总览控制
         0 => {
             card!(148, 58, 396, 114, 10., 28);
-            // Large segmented work mode toggle
             card!(162, 70, 368, 36, 8., 20);
             if !is_pet {
                 card!(164, 72, 180, 32, 7., 245);
@@ -169,29 +180,26 @@ pub(super) fn draw_content(
             text(222, 88, "鼠标跟随", if !is_pet { 16 } else { 205 }, 14, 600);
             text(406, 88, "自由桌宠", if is_pet { 16 } else { 205 }, 14, 600);
 
-            // Quick action buttons row
-            card!(162, 118, 118, 40, 8., if d.off { 245 } else { 44 });
+            // Two balanced quick buttons
+            card!(162, 118, 178, 40, 8., if d.off { 245 } else { 44 });
             text(
-                188,
+                220,
                 138,
                 if d.off { "恢复营业" } else { "暂停营业" },
                 if d.off { 16 } else { 245 },
                 14,
                 600,
             );
-            card!(287, 118, 118, 40, 8., if a.paused { 245 } else { 44 });
+            card!(350, 118, 180, 40, 8., if a.paused { 245 } else { 44 });
             text(
-                313,
+                410,
                 138,
                 if a.paused { "显示小猫" } else { "隐藏小猫" },
                 if a.paused { 16 } else { 245 },
                 14,
                 600,
             );
-            card!(412, 118, 118, 40, 8., 44);
-            text(431, 138, "移到当前屏", 240, 14, 500);
 
-            // Demo actions card
             card!(148, 182, 396, 234, 10., 28);
             text(164, 202, "动作演示", 230, 14, 600);
             text(236, 202, "点击即可预览小猫动作", 140, 12, 400);
@@ -213,51 +221,31 @@ pub(super) fn draw_content(
         // 1: 行为
         1 => {
             if is_pet {
-                card!(148, 58, 396, 198, 10., 28);
-                text(164, 82, "性格预设", 170, 14, 400);
-                for (bx, label, on) in [(248, "活泼", c.pet_lively), (344, "慵懒", !c.pet_lively)] {
-                    card!(bx, 68, 86, 28, 7., if on { 245 } else { 42 });
-                    text(bx + 28, 82, label, if on { 16 } else { 220 }, 14, 600);
-                }
-                for (i, (label, val)) in [
-                    ("活跃度", c.pet_activity),
-                    ("好奇心", c.pet_curiosity),
-                    ("贪睡度", c.pet_sleepy),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let y = 122 + i as i32 * 46;
-                    text(164, y, label, 240, 14, 500);
-                    draw_slider(pm, 240, 192, y, val as f32 / 100.0, sx, sy, z, true);
-                    let val_str = if i == 2 && val == 0 {
-                        "0% 永不睡".to_string()
-                    } else {
-                        format!("{val}%")
-                    };
-                    text(444, y, &val_str, if i == 2 && val == 0 { 245 } else { 195 }, 13, 600);
-                }
+                card!(148, 58, 396, 174, 10., 28);
+                text(164, 90, "自然打盹（活动 1–2 分钟后自动小睡）", 240, 14, 500);
+                draw_toggle(pm, 512., 90., sx, sy, z, c.pet_nap);
 
-                card!(148, 266, 396, 150, 10., 28);
-                text(164, 294, "注意机制（鼠标在旁转悠时主动互动）", 240, 14, 500);
-                draw_toggle(pm, 512., 294., sx, sy, z, c.pet_attention);
+                text(164, 138, "点击穿透（纯观看，不拦截猫身点击）", 240, 14, 500);
+                draw_toggle(pm, 512., 138., sx, sy, z, c.pet_click_through);
 
-                text(164, 336, "点击穿透（纯观看，不拦截猫身点击）", 240, 14, 500);
-                draw_toggle(pm, 512., 336., sx, sy, z, c.pet_click_through);
-
-                text(164, 382, "活动范围", 170, 14, 400);
+                text(164, 192, "活动范围", 170, 14, 400);
                 for (idx, (mode, label)) in [(2u8, "当前屏"), (1, "主屏"), (0, "所有屏")]
                     .into_iter()
                     .enumerate()
                 {
-                    let bx = 240 + idx as i32 * 76;
+                    let bx = 248 + idx as i32 * 90;
                     let on = c.pet_screens == mode;
-                    card!(bx, 368, 68, 28, 7., if on { 245 } else { 42 });
-                    let pad = if mode == 1 { 20 } else { 13 };
-                    text(bx + pad, 382, label, if on { 16 } else { 220 }, 13, 500);
+                    card!(bx, 178, 80, 28, 7., if on { 245 } else { 42 });
+                    let pad = if mode == 1 { 26 } else { 19 };
+                    text(bx + pad, 192, label, if on { 16 } else { 220 }, 13, 500);
                 }
-                card!(472, 368, 58, 28, 7., 44);
-                text(486, 382, "召回", 240, 13, 500);
+
+                card!(148, 244, 396, 172, 10., 28);
+                text(164, 274, "自由桌宠说明", 240, 15, 600);
+                text(164, 306, "· 小猫会在选定屏幕内自由散步、奔跑与随机做动作。", 165, 13, 400);
+                text(164, 334, "· 左键单击：随机喵叫、加载或转圈。", 165, 13, 400);
+                text(164, 362, "· 左键按住拖动：纯移动小猫位置，松手即停。", 165, 13, 400);
+                text(164, 390, "· 开启点击穿透后，鼠标将完全穿透小猫。", 150, 12, 400);
             } else {
                 card!(148, 58, 396, 206, 10., 28);
                 text(164, 82, "跟随策略", 170, 14, 400);
@@ -283,7 +271,7 @@ pub(super) fn draw_content(
                 } else {
                     text(164, 136, "灵敏跟随已启用", 245, 16, 600);
                     text(164, 168, "小猫紧跟系统指针，保留原生快速折返停顿手感。", 165, 13, 400);
-                    text(164, 198, "切换到「慵懒」后可单独调节反应、速度与半径。", 150, 13, 400);
+                    text(164, 198, "切换到「慵懒」后可按 5% 步进调节反应、速度与半径。", 150, 13, 400);
                 }
 
                 card!(148, 274, 396, 142, 10., 28);
@@ -308,16 +296,9 @@ pub(super) fn draw_content(
                 card!(bx, 72, 86, 28, 7., if on { 245 } else { 42 });
                 text(bx + 28, 86, label, if on { 16 } else { 220 }, 14, 600);
             }
-            let pct = (c.active_scale() * 100.0).round() as i32;
-            text(
-                164,
-                138,
-                if is_pet { "猫咪大小（桌宠）" } else { "猫咪大小" },
-                240,
-                14,
-                500,
-            );
-            draw_slider(pm, 288, 184, 138, (pct - 50) as f32 / 150.0, sx, sy, z, true);
+            let pct = (c.scale * 100.0).round() as i32;
+            text(164, 138, "猫咪大小", 240, 14, 500);
+            draw_slider(pm, 248, 220, 138, (pct - 50) as f32 / 150.0, sx, sy, z, true);
             text(484, 138, &format!("{pct}%"), 245, 13, 600);
 
             card!(148, 192, 396, 132, 10., 28);
@@ -361,37 +342,37 @@ pub(super) fn draw_content(
             draw_toggle(pm, 512., 394., sx, sy, z, a.show_bones);
         }
 
-        // 3: 声音（总音量 + 4 组独立分类音量/静音/试听 + 系统音量变化喵叫）
+        // 3: 声音（总音量 + 4 组独立分类音量/静音/试听，全部 5% 吸附）
         3 => {
-            card!(148, 58, 396, 100, 10., 28);
-            text(164, 82, "互动音效总开关", 245, 14, 600);
-            draw_toggle(pm, 512., 82., sx, sy, z, c.sound_enabled);
+            card!(148, 58, 396, 108, 10., 28);
+            text(164, 84, "互动音效总开关", 245, 14, 600);
+            draw_toggle(pm, 512., 84., sx, sy, z, c.sound_enabled);
 
-            text(164, 128, "总音量", 220, 14, 500);
+            text(164, 134, "总音量", 220, 14, 500);
             draw_slider(
                 pm,
                 230,
                 238,
-                128,
+                134,
                 c.volume as f32 / 100.0,
                 sx,
                 sy,
                 z,
                 c.sound_enabled,
             );
-            text(482, 128, &format!("{}%", c.volume), 245, 13, 600);
+            text(482, 134, &format!("{}%", c.volume), 245, 13, 600);
 
-            card!(148, 168, 396, 194, 10., 28);
+            card!(148, 178, 396, 238, 10., 28);
+            text(164, 200, "分类型音量（按 5% 吸附调节）", 170, 13, 500);
             for (i, label) in ["喵叫声", "拍爪与动作", "呼噜与翻滚", "睡眠呼吸"]
                 .iter()
                 .enumerate()
             {
-                let y = 196 + i as i32 * 45;
+                let y = 238 + i as i32 * 46;
                 let (vol, muted) = c.category_audio(i);
                 let active = c.sound_enabled && !muted;
                 text(162, y, label, if active { 242 } else { 145 }, 13, 500);
 
-                // Mute button
                 card!(248, y - 13, 46, 26, 6., if muted { 42 } else { 238 });
                 text(
                     258,
@@ -402,19 +383,13 @@ pub(super) fn draw_content(
                     600,
                 );
 
-                // Category volume slider (leave generous gap before percentage label at 100%)
                 draw_slider(pm, 306, 114, y, vol as f32 / 100.0, sx, sy, z, active);
                 text(436, y, &format!("{vol}%"), if active { 235 } else { 130 }, 12, 500);
 
-                // Audition button
                 let can_try = active && !d.off && c.volume > 0 && vol > 0;
                 card!(482, y - 13, 48, 26, 6., if can_try { 48 } else { 32 });
                 text(494, y, "试听", if can_try { 240 } else { 120 }, 12, 500);
             }
-
-            card!(148, 370, 396, 46, 10., 28);
-            text(164, 393, "系统音量变化时猫叫", 240, 14, 500);
-            draw_toggle(pm, 512., 393., sx, sy, z, c.system_volume_meow);
         }
 
         // 4: 休息
@@ -467,62 +442,68 @@ pub(super) fn draw_content(
             );
         }
 
-        // 5: 系统（唯一暂停/营业全局快捷键 + 系统开关）
+        // 5: 系统（3 组全局快捷键 + 系统开关）
         _ => {
-            card!(148, 58, 396, 138, 10., 28);
-            text(164, 84, "启用「暂停 / 营业」全局快捷键", 242, 14, 600);
-            draw_toggle(pm, 512., 84., sx, sy, z, d.rest_hotkey_on);
-
-            text(164, 128, "快捷键", 170, 14, 400);
-            let rec = RECORDING_KEY.get();
-            card!(228, 112, 162, 32, 7., if rec { 245 } else { 44 });
-            let ktxt = if rec {
-                "按下组合键…".to_string()
-            } else if d.rest_hotkey_on && !d.rest_bound && d.rest_key != 0 {
-                "冲突 · 点击重设".into()
-            } else {
-                key_text(d.rest_key)
-            };
-            text(242, 128, &ktxt, if rec { 16 } else { 242 }, 13, 500);
-
-            card!(400, 112, 68, 32, 7., 42);
-            text(414, 128, "设默认", 220, 12, 500);
-            card!(476, 112, 54, 32, 7., 42);
-            text(491, 128, "清除", 195, 12, 500);
-
+            card!(148, 58, 396, 172, 10., 28);
+            text(164, 80, "全局快捷键", 242, 14, 600);
             let note = if !d.note.is_empty() {
                 d.note.as_str()
             } else {
-                "仅保留此一项全局热键，点击键位框录入，Esc 取消"
+                "点击键位录入，Esc 取消"
             };
-            text(164, 170, note, 155, 12, 400);
+            text(252, 80, note, 150, 12, 400);
 
-            card!(148, 206, 396, 144, 10., 28);
-            text(164, 234, "开机自启动", 240, 14, 500);
-            draw_toggle(pm, 512., 234., sx, sy, z, is_autostart_enabled());
+            for (i, label) in HOTKEY_LABELS.iter().enumerate() {
+                let y = 118 + i as i32 * 40;
+                let rec = RECORDING_KEY.get() == i as i32;
+                let on = d.key_on[i];
+                text(164, y, label, if on { 240 } else { 150 }, 13, 500);
 
-            text(164, 278, "全屏应用时自动隐藏", 240, 14, 500);
-            draw_toggle(pm, 512., 278., sx, sy, z, c.pause_in_fullscreen);
+                // Enable/disable toggle
+                draw_toggle(pm, 272., y as f32, sx, sy, z, on);
 
-            text(164, 322, "截图与录屏时隐藏猫咪", 240, 14, 500);
-            draw_toggle(pm, 512., 322., sx, sy, z, d.exclude);
+                // Key capture box
+                card!(304, y - 14, 166, 28, 6., if rec { 245 } else { 44 });
+                let ktxt = if rec {
+                    "按下组合键…".to_string()
+                } else if on && !d.bound[i] && d.keys[i] != 0 {
+                    "冲突 · 点击重设".into()
+                } else {
+                    key_text(d.keys[i])
+                };
+                text(316, y, &ktxt, if rec { 16 } else if on { 242 } else { 150 }, 12, 500);
 
-            card!(148, 360, 396, 56, 10., 28);
+                // Clear button
+                card!(478, y - 14, 52, 28, 6., 40);
+                text(492, y, "清除", 190, 12, 500);
+            }
+
+            card!(148, 240, 396, 126, 10., 28);
+            text(164, 264, "开机自启动", 240, 14, 500);
+            draw_toggle(pm, 512., 264., sx, sy, z, is_autostart_enabled());
+
+            text(164, 304, "全屏应用时自动隐藏", 240, 14, 500);
+            draw_toggle(pm, 512., 304., sx, sy, z, c.pause_in_fullscreen);
+
+            text(164, 344, "截图与录屏时隐藏猫咪", 240, 14, 500);
+            draw_toggle(pm, 512., 344., sx, sy, z, d.exclude);
+
+            card!(148, 374, 396, 42, 10., 28);
             text(
                 164,
-                380,
+                395,
                 concat!("PawStep · ", env!("CARGO_PKG_VERSION")),
-                235,
-                14,
+                225,
+                13,
                 600,
             );
             text(
-                164,
-                400,
+                312,
+                395,
                 if !d.capture_ok {
-                    "提示：当前系统未能启用截图排除"
+                    "系统未能启用截图排除"
                 } else {
-                    "独立本地配置 · 不影响旧版设置"
+                    "独立本地配置"
                 },
                 145,
                 12,
@@ -533,25 +514,28 @@ pub(super) fn draw_content(
 }
 
 pub(super) fn registered(m: &MSG, a: &mut WinApp) -> bool {
-    if !RECORDING_KEY.get() {
+    let rec = RECORDING_KEY.get();
+    if rec < 0 {
         return false;
     }
-    if m.wParam.0 == duty::HOTKEY_REST_ID as usize {
-        RECORDING_KEY.set(false);
+    if m.wParam.0 == (rec as usize + 1) {
+        RECORDING_KEY.set(-1);
         a.duty.note = "已保存".into();
-        redraw();
-        return true;
+    } else {
+        a.duty.note = "快捷键冲突，请换一个组合".into();
     }
-    false
+    redraw();
+    true
 }
 
 pub(super) unsafe fn key(m: &MSG, a: &mut WinApp) -> bool {
-    if !RECORDING_KEY.get() || !matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+    let id = RECORDING_KEY.get();
+    if id < 0 || !matches!(m.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         return false;
     }
     let v = m.wParam.0 as u32;
     if v == 27 {
-        RECORDING_KEY.set(false);
+        RECORDING_KEY.set(-1);
         a.duty.note.clear();
         redraw();
         return true;
@@ -566,9 +550,9 @@ pub(super) unsafe fn key(m: &MSG, a: &mut WinApp) -> bool {
         }
     }
     if !matches!(v, 32 | 48..=57 | 65..=90 | 112..=135) || (mods == 0 && v < 112) {
-        a.duty.note = "请使用组合键（如 Ctrl+Alt+S）或 F1–F24".into();
-    } else if a.bind_rest_hotkey(mods * 256 + v, true) {
-        RECORDING_KEY.set(false);
+        a.duty.note = "请用组合键或 F1–F24".into();
+    } else if a.bind_hotkey(id as usize, mods * 256 + v, true) {
+        RECORDING_KEY.set(-1);
         a.duty.save();
     }
     redraw();
@@ -588,15 +572,11 @@ pub(super) fn reset_current_page(a: &mut WinApp) {
             a.config.save();
         }
         2 => {
-            if a.config.work_mode == WorkMode::Pet {
-                a.config.pet_scale = 1.0;
-            } else {
-                a.config.scale = 1.0;
-                a.config.dot_scale = 1.0;
-                a.config.dot_style = 0;
-                a.config.cursor_mode = CursorMode::ReplaceDot;
-            }
+            a.config.scale = 1.0;
+            a.config.dot_scale = 1.0;
+            a.config.dot_style = 0;
             a.config.coat = CoatKind::Black;
+            a.config.cursor_mode = CursorMode::ReplaceDot;
             a.config.click_ripple = true;
             a.show_bones = false;
             a.ensure_buffer_size();
@@ -618,7 +598,12 @@ pub(super) fn reset_current_page(a: &mut WinApp) {
             a.relocate();
         }
         5 => {
-            a.bind_rest_hotkey(duty::DEFAULT_REST_KEY, true);
+            for i in 0..duty::DEFAULT_KEYS.len() {
+                a.bind_hotkey(i, 0, false);
+            }
+            for (i, &k) in duty::DEFAULT_KEYS.iter().enumerate() {
+                a.bind_hotkey(i, k, true);
+            }
             a.duty.exclude = true;
             a.set_capture();
             a.duty.save();
@@ -633,7 +618,7 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
     let down = matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK);
     let page = PAGE.get();
 
-    // Active drag handling across all slider IDs
+    // Active drag handling across all 5%-snapped sliders
     let drag = DRAG.get();
     if drag != 0 && matches!(m.message, WM_MOUSEMOVE | WM_LBUTTONUP) {
         apply_slider_drag(a, drag, x);
@@ -661,30 +646,11 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
         return false;
     }
 
-    // Mouse wheel support on sliders
-    if m.message == WM_MOUSEWHEEL {
-        let delta = (m.wParam.0 >> 16) as i16 as i32;
-        let shift = (m.wParam.0 & 4) != 0;
-        let (prev_k, rem) = WHEEL.get();
-        let key = (page as i32) * 100 + (y / 36);
-        let sum = delta + if prev_k == key { rem } else { 0 };
-        WHEEL.set((key, sum % 120));
-        let steps = sum / 120;
-        if steps == 0 {
-            return true;
-        }
-        if handle_wheel(a, page, y, steps, shift) {
-            redraw();
-            return true;
-        }
-        return false;
-    }
-
     if !down {
         return false;
     }
 
-    RECORDING_KEY.set(false);
+    RECORDING_KEY.set(-1);
     a.duty.note.clear();
 
     match page {
@@ -697,9 +663,8 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
                 }
             } else if (118..=158).contains(&y) {
                 match x {
-                    162..=280 => a.toggle_duty(),
-                    287..=405 => a.handle_menu_command(CMD_TOGGLE_PAUSE),
-                    412..=530 => a.move_pet_to_cursor_screen(),
+                    162..=340 => a.toggle_duty(),
+                    350..=530 => a.handle_menu_command(CMD_TOGGLE_PAUSE),
                     _ => {}
                 }
             } else {
@@ -713,62 +678,29 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
         1 => {
             if a.config.work_mode == WorkMode::Pet {
                 match y {
-                    66..=100 if (246..=338).contains(&x) => {
-                        a.config.pet_lively = true;
-                        a.config.pet_activity = 70;
-                        a.config.pet_curiosity = 50;
-                        a.config.pet_sleepy = 30;
+                    70..=110 => {
+                        a.config.pet_nap = !a.config.pet_nap;
                         a.config.save();
                     }
-                    66..=100 if (342..=434).contains(&x) => {
-                        a.config.pet_lively = false;
-                        a.config.pet_activity = 25;
-                        a.config.pet_curiosity = 30;
-                        a.config.pet_sleepy = 75;
-                        a.config.save();
-                    }
-                    104..=236 if (230..=442).contains(&x) => {
-                        let i = ((y - 104) / 46).clamp(0, 2);
-                        DRAG.set(101 + i);
-                        let _ = SetCapture(h);
-                        apply_slider_drag(a, 101 + i, x);
-                    }
-                    276..=312 => {
-                        a.config.pet_attention = !a.config.pet_attention;
-                        a.config.save();
-                    }
-                    318..=354 => {
+                    118..=158 => {
                         a.config.pet_click_through = !a.config.pet_click_through;
                         if a.config.pet_click_through {
                             a.cancel_pet_interaction();
                         }
                         a.config.save();
                     }
-                    364..=400 => match x {
-                        238..=310 => {
-                            a.config.pet_screens = 2;
-                            a.refresh_pet_areas();
-                            a.config.save();
-                        }
-                        314..=386 => {
-                            a.config.pet_screens = 1;
-                            a.refresh_pet_areas();
-                            a.config.save();
-                        }
-                        390..=466 => {
-                            a.config.pet_screens = 0;
-                            a.refresh_pet_areas();
-                            a.config.save();
-                        }
-                        470..=534 => a.move_pet_to_cursor_screen(),
-                        _ => {}
-                    },
+                    172..=212 if x >= 244 => {
+                        let idx = ((x - 244) / 90).clamp(0, 2) as usize;
+                        a.config.pet_screens = [2, 1, 0][idx];
+                        a.refresh_pet_areas();
+                        a.config.save();
+                    }
                     _ => {}
                 }
             } else {
                 match y {
-                    66..=100 if (246..=338).contains(&x) && a.config.lazy => toggle_follow(a),
-                    66..=100 if (342..=434).contains(&x) && !a.config.lazy => toggle_follow(a),
+                    66..=100 if (246..=338).contains(&x) && a.config.lazy => a.toggle_follow_style(),
+                    66..=100 if (342..=434).contains(&x) && !a.config.lazy => a.toggle_follow_style(),
                     108..=244 if a.config.lazy && (238..=470).contains(&x) => {
                         let i = ((y - 108) / 46).clamp(0, 2);
                         DRAG.set(111 + i);
@@ -792,7 +724,7 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             match y {
                 70..=104 if (246..=338).contains(&x) => a.handle_menu_command(CMD_COAT_BLACK),
                 70..=104 if (342..=434).contains(&x) => a.handle_menu_command(CMD_COAT_ORANGE),
-                122..=156 if (278..=482).contains(&x) => {
+                122..=156 if (238..=478).contains(&x) => {
                     DRAG.set(201);
                     let _ = SetCapture(h);
                     apply_slider_drag(a, 201, x);
@@ -821,23 +753,23 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             }
         }
         3 => match y {
-            66..=100 => {
+            66..=104 => {
                 a.config.sound_enabled = !a.config.sound_enabled;
                 a.sync_audio_mix();
                 a.config.save();
             }
-            110..=148 if (220..=478).contains(&x) => {
+            116..=154 if (220..=478).contains(&x) => {
                 DRAG.set(300);
                 let _ = SetCapture(h);
                 apply_slider_drag(a, 300, x);
             }
-            176..=358 => {
-                let i = (((y - 176) / 45) as usize).min(3);
+            218..=402 => {
+                let i = (((y - 218) / 46) as usize).min(3);
                 if (246..=296).contains(&x) {
                     a.config.toggle_category_mute(i);
                     a.sync_audio_mix();
                     a.config.save();
-                } else if (298..=442).contains(&x) {
+                } else if (298..=430).contains(&x) {
                     DRAG.set(301 + i as i32);
                     let _ = SetCapture(h);
                     apply_slider_drag(a, 301 + i as i32, x);
@@ -845,10 +777,6 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
                     let rate = a.config.coat.palette().voice_rate;
                     a.audio.preview_category(AudioCategory::from_index(i), rate);
                 }
-            }
-            372..=416 => {
-                a.config.system_volume_meow = !a.config.system_volume_meow;
-                a.config.save();
             }
             _ => {}
         },
@@ -885,31 +813,27 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             _ => {}
         },
         _ => match y {
-            66..=104 => {
-                let next = !a.duty.rest_hotkey_on;
-                let key = if a.duty.rest_key == 0 {
-                    duty::DEFAULT_REST_KEY
-                } else {
-                    a.duty.rest_key
-                };
-                a.bind_rest_hotkey(key, next);
-                a.duty.save();
+            98..=218 => {
+                let i = (((y - 98) / 40) as usize).min(2);
+                if (248..=296).contains(&x) {
+                    let next = !a.duty.key_on[i];
+                    let k = if a.duty.keys[i] == 0 {
+                        duty::DEFAULT_KEYS[i]
+                    } else {
+                        a.duty.keys[i]
+                    };
+                    a.bind_hotkey(i, k, next);
+                    a.duty.save();
+                } else if (302..=472).contains(&x) {
+                    RECORDING_KEY.set(i as i32);
+                } else if (476..=534).contains(&x) {
+                    a.bind_hotkey(i, 0, false);
+                    a.duty.save();
+                }
             }
-            110..=148 => match x {
-                226..=392 => RECORDING_KEY.set(true),
-                398..=470 => {
-                    a.bind_rest_hotkey(duty::DEFAULT_REST_KEY, true);
-                    a.duty.save();
-                }
-                474..=534 => {
-                    a.bind_rest_hotkey(0, false);
-                    a.duty.save();
-                }
-                _ => {}
-            },
-            214..=256 => a.handle_menu_command(CMD_TOGGLE_AUTOSTART),
-            258..=300 => a.handle_menu_command(CMD_TOGGLE_FULLSCREEN),
-            302..=346 => {
+            246..=284 => a.handle_menu_command(CMD_TOGGLE_AUTOSTART),
+            286..=324 => a.handle_menu_command(CMD_TOGGLE_FULLSCREEN),
+            326..=364 => {
                 a.duty.exclude = !a.duty.exclude;
                 a.set_capture();
                 a.duty.save();
@@ -924,101 +848,50 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
 
 fn apply_slider_drag(a: &mut WinApp, id: i32, x: i32) {
     match id {
-        101 => a.config.pet_activity = slider_value_from_x(x, 240, 192, 0, 100) as u8,
-        102 => a.config.pet_curiosity = slider_value_from_x(x, 240, 192, 0, 100) as u8,
-        103 => a.config.pet_sleepy = slider_value_from_x(x, 240, 192, 0, 100) as u8,
-        111 => a.config.patience = slider_value_from_x(x, 248, 212, 0, 100),
-        112 => a.config.speed = slider_value_from_x(x, 248, 212, 20, 200),
-        113 => a.config.radius = slider_value_from_x(x, 248, 212, 20, 300),
+        111 => a.config.patience = slider_snap(x, 248, 212, 0, 100, 5),
+        112 => a.config.speed = slider_snap(x, 248, 212, 20, 200, 5),
+        113 => a.config.radius = slider_snap(x, 248, 212, 20, 300, 5),
         201 => {
-            let pct = (slider_value_from_x(x, 288, 184, 50, 200) / 5) * 5;
-            *a.config.active_scale_mut() = pct as f32 / 100.0;
+            let pct = slider_snap(x, 248, 220, 50, 200, 5);
+            a.config.scale = pct as f32 / 100.0;
             a.ensure_buffer_size();
         }
         202 => {
-            let dpct = slider_value_from_x(x, 240, 228, 10, 180);
+            let dpct = slider_snap(x, 240, 228, 10, 180, 5);
             a.config.dot_scale = dpct as f32 / 30.0;
         }
         300 => {
-            a.config.volume = slider_value_from_x(x, 230, 238, 0, 100) as u8;
+            a.config.volume = slider_snap(x, 230, 238, 0, 100, 5) as u8;
             a.sync_audio_mix();
         }
         301..=304 => {
             let idx = (id - 301) as usize;
-            let v = slider_value_from_x(x, 306, 114, 0, 100) as u8;
+            let v = slider_snap(x, 306, 114, 0, 100, 5) as u8;
             a.config.set_category_volume(idx, v);
             a.sync_audio_mix();
         }
         401 => {
-            a.duty.gap = slider_value_from_x(x, 294, 224, 0, 100);
+            a.duty.gap = slider_snap(x, 294, 224, 0, 100, 5);
         }
         _ => {}
     }
 }
 
-fn handle_wheel(a: &mut WinApp, page: usize, y: i32, steps: i32, shift: bool) -> bool {
-    let mult = if shift { 5 } else { 1 };
-    let d = steps * mult;
-    match page {
-        1 if a.config.work_mode == WorkMode::Pet && (104..=236).contains(&y) => {
-            match ((y - 104) / 46).clamp(0, 2) {
-                0 => a.config.pet_activity = (a.config.pet_activity as i32 + d).clamp(0, 100) as u8,
-                1 => a.config.pet_curiosity = (a.config.pet_curiosity as i32 + d).clamp(0, 100) as u8,
-                _ => a.config.pet_sleepy = (a.config.pet_sleepy as i32 + d).clamp(0, 100) as u8,
-            }
-            a.config.save();
-            true
-        }
-        1 if a.config.work_mode == WorkMode::Follow && a.config.lazy && (108..=244).contains(&y) => {
-            match ((y - 108) / 46).clamp(0, 2) {
-                0 => a.config.patience = (a.config.patience + d).clamp(0, 100),
-                1 => a.config.speed = (a.config.speed + d).clamp(20, 200),
-                _ => a.config.radius = (a.config.radius + d).clamp(20, 300),
-            }
-            a.config.save();
-            true
-        }
-        2 if (122..=156).contains(&y) => {
-            let s = a.config.active_scale_mut();
-            *s = ((*s * 100.).round() as i32 + steps * 5).clamp(50, 200) as f32 / 100.;
-            a.ensure_buffer_size();
-            a.config.save();
-            true
-        }
-        2 if a.config.work_mode == WorkMode::Follow && (242..=276).contains(&y) => {
-            a.config.dot_scale =
-                ((a.config.dot_scale * 30.).round() as i32 + d).clamp(10, 180) as f32 / 30.;
-            a.config.save();
-            true
-        }
-        3 if (110..=148).contains(&y) => {
-            a.config.volume = (a.config.volume as i32 + d).clamp(0, 100) as u8;
-            a.sync_audio_mix();
-            a.config.save();
-            true
-        }
-        3 if (176..=358).contains(&y) => {
-            let idx = (((y - 176) / 45) as usize).min(3);
-            let (cur, _) = a.config.category_audio(idx);
-            a.config.set_category_volume(idx, (cur as i32 + d).clamp(0, 100) as u8);
-            a.sync_audio_mix();
-            a.config.save();
-            true
-        }
-        4 if (156..=194).contains(&y) => {
-            a.duty.gap = (a.duty.gap + d).clamp(0, 100);
-            a.duty.anchor = query_cursor_pos();
-            a.relocate();
-            a.duty.save();
-            true
-        }
-        _ => false,
-    }
-}
-
 #[test]
-fn rest_hotkey_format_matches_default() {
-    assert_eq!(key_text(duty::DEFAULT_REST_KEY), "Ctrl+Alt+S");
+fn hotkeys_and_five_percent_slider_snapping_work() {
+    assert_eq!(
+        duty::DEFAULT_KEYS.map(key_text),
+        ["Ctrl+Alt+S", "Ctrl+Alt+D", "Ctrl+Alt+L"]
+    );
     assert_eq!(key_text(0), "未设置");
     assert_eq!(key_text(135), "F24");
+
+    // Every position along a 0..100 slider snaps cleanly to multiples of 5.
+    for x in 100..=300 {
+        let v = slider_snap(x, 100, 200, 0, 100, 5);
+        assert_eq!(v % 5, 0);
+        assert!((0..=100).contains(&v));
+    }
+    assert_eq!(slider_snap(100, 100, 200, 0, 100, 5), 0);
+    assert_eq!(slider_snap(300, 100, 200, 0, 100, 5), 100);
 }

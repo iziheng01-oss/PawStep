@@ -1,48 +1,24 @@
-//! Desktop Pet runtime coordinator wiring AG-01 (`Brain`) and AG-03 (`Overlay`)
-//! with `CatController`, an attention mechanism for nearby cursor play, and
-//! immediate non-repeating random tap animations (no grab/drag/toss).
+//! Lean Desktop Pet runtime coordinator:
+//! - Autonomous roaming, running, random demo animations & natural napping via `PetBrain`
+//! - Left-click tap: non-repeating random pick from `[Meow, Loading, Purr360]`
+//! - Left-button press & drag: pure direct displacement (zero hang/sway/toss/land bloat)
 
-use crate::animation::Overlay;
 use crate::clips::ClipId;
 use crate::config::AppConfig;
-use crate::contracts::{
-    Animator, Behavior, Gesture, Intent, Layer, Motion, Point, Stage, Stimulus, World,
-};
 use crate::controller::CatController;
-use crate::pet::Brain;
+use crate::pet::{clamp_point_to_areas, Area, Intent, PetBrain, Point};
 use crate::pose::Pose;
 use tiny_skia::Pixmap;
 
-const BRAIN_DECIDE_PERIOD_S: f32 = 0.20;
-const ATTENTION_RADIUS_LOGICAL: f32 = 260.0;
-const ATTENTION_TRIGGER_S: f32 = 1.0;
-const ATTENTION_PAW_DIST_LOGICAL: f32 = 62.0;
-const ATTENTION_COOLDOWN_LO_S: f32 = 10.0;
-const ATTENTION_COOLDOWN_HI_S: f32 = 15.0;
-const ORBIT_DURATION_S: f32 = 2.6;
-
-const TAP_CLIPS: [ClipId; 7] = [
-    ClipId::Roll,
-    ClipId::Meow,
-    ClipId::Purr360,
-    ClipId::Stretch,
-    ClipId::PawLeft,
-    ClipId::PawRight,
-    ClipId::PawBoth,
-];
+const DRAG_THRESH_DIP: f32 = 5.0;
+const TAP_CLIPS: [ClipId; 3] = [ClipId::Meow, ClipId::Loading, ClipId::Purr360];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum PetInput {
-    Tap(Point),
-    Wheel(i32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum AttentionState {
-    Idle,
-    Approach { timer: f32 },
-    Orbit { timer: f32, angle: f32, dir: f32 },
-    Play { timer: f32, clip: ClipId },
+    LeftDown(Point),
+    LeftMove(Point),
+    LeftUp(Point),
+    Cancel,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,501 +29,276 @@ pub(super) struct PetStepOut {
     pub state: ClipId,
     pub purring: bool,
     pub meow_loud: Option<f32>,
-    pub pat_both: Option<bool>,
+    pub dragging: bool,
 }
 
 pub(super) struct PetRuntime {
-    brain: Brain,
+    brain: PetBrain,
     rng: u64,
-    decide_accum: f32,
     intent: Intent,
     pos: Point,
-    vel: Point,
+    leash: Point,
 
-    attention: AttentionState,
-    attention_dwell_s: f32,
-    attention_cooldown_s: f32,
-    last_attention_idx: usize,
+    pressed: bool,
+    dragging: bool,
+    press_ptr: Point,
+    press_cat: Point,
+
     last_tap_idx: usize,
     tap_hold_s: f32,
-
-    blink_elapsed: f32,
-    blink_active: bool,
-    ambient_timer: f32,
-    last_pointer: Point,
-    pending_stimulus: Option<Stimulus>,
     pending_meow: Option<f32>,
-    pending_pat: Option<bool>,
 }
 
 impl PetRuntime {
     pub fn new(start: Point, seed: u64) -> Self {
         Self {
-            brain: Brain::new(seed),
+            brain: PetBrain::new(seed),
             rng: seed ^ 0x517C_C1B7_2722_0A95 | 1,
-            decide_accum: BRAIN_DECIDE_PERIOD_S,
             intent: Intent {
                 target: start,
                 clip: ClipId::Idle,
-                hold_s: 0.0,
-                gaze: None,
             },
             pos: start,
-            vel: Point::default(),
-            attention: AttentionState::Idle,
-            attention_dwell_s: 0.0,
-            attention_cooldown_s: 0.0,
-            last_attention_idx: usize::MAX,
+            leash: start,
+            pressed: false,
+            dragging: false,
+            press_ptr: start,
+            press_cat: start,
             last_tap_idx: usize::MAX,
             tap_hold_s: 0.0,
-            blink_elapsed: 0.0,
-            blink_active: false,
-            ambient_timer: 0.0,
-            last_pointer: start,
-            pending_stimulus: None,
             pending_meow: None,
-            pending_pat: None,
         }
     }
 
-    fn next_rand(&mut self) -> u64 {
-        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    fn pick_non_repeating(&mut self, len: usize, last: usize) -> usize {
-        if len <= 1 {
-            return 0;
-        }
-        let mut idx = (self.next_rand() as usize) % len;
-        if idx == last {
-            idx = (idx + 1 + ((self.next_rand() as usize) % (len - 1))) % len;
-        }
-        idx
-    }
-
-    fn rand_range(&mut self, lo: f32, hi: f32) -> f32 {
-        let u = ((self.next_rand() >> 40) as f32) / ((1u32 << 24) as f32);
-        lo + (hi - lo) * u
+    pub fn is_capturing(&self) -> bool {
+        self.pressed || self.dragging
     }
 
     pub fn sync_position(&mut self, p: Point) {
         self.pos = p;
+        self.leash = p;
         self.intent.target = p;
-        self.vel = Point::default();
-        self.attention = AttentionState::Idle;
-        self.attention_dwell_s = 0.0;
+        self.pressed = false;
+        self.dragging = false;
         self.tap_hold_s = 0.0;
+        self.brain.interrupt(p);
     }
 
-    pub fn cancel(&mut self, world: World<'_>, cfg: &AppConfig) {
-        self.attention = AttentionState::Idle;
-        self.attention_dwell_s = 0.0;
+    pub fn cancel(&mut self) {
+        self.pressed = false;
+        self.dragging = false;
         self.tap_hold_s = 0.0;
-        self.vel = Point::default();
-        self.intent = self
-            .brain
-            .decide(world, cfg.pet_character(), Stimulus::Interrupted);
-        self.decide_accum = 0.0;
+        self.brain.interrupt(self.pos);
     }
 
+    fn next_tap_clip(&mut self) -> ClipId {
+        self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut idx = ((z ^ (z >> 31)) as usize) % TAP_CLIPS.len();
+        if idx == self.last_tap_idx {
+            idx = (idx + 1) % TAP_CLIPS.len();
+        }
+        self.last_tap_idx = idx;
+        TAP_CLIPS[idx]
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_input(
         &mut self,
         ev: PetInput,
-        world: World<'_>,
+        areas: &[Area],
+        footprint: Point,
+        dpi_scale: f32,
         cfg: &AppConfig,
         controller: &mut CatController,
         now_ms: f64,
     ) {
         match ev {
-            PetInput::Tap(_pt) => {
-                if cfg.pet_click_through {
-                    return;
-                }
-                // Cancel ongoing attention approach/orbit so tap feels instant.
-                self.attention = AttentionState::Idle;
-                self.attention_dwell_s = 0.0;
-
-                // Wake immediately if sleeping, otherwise pick a non-repeating random tap clip.
-                let clip = if matches!(controller.state(), ClipId::Sleep | ClipId::LieDown) {
-                    ClipId::Wake
-                } else {
-                    let idx = self.pick_non_repeating(TAP_CLIPS.len(), self.last_tap_idx);
-                    self.last_tap_idx = idx;
-                    TAP_CLIPS[idx]
-                };
-
-                self.blink_active = true;
-                self.blink_elapsed = 0.0;
-                self.tap_hold_s = match clip {
-                    ClipId::Roll => 1.35,
-                    ClipId::Stretch => 1.85,
-                    ClipId::Purr360 => clip.duration().min(2.4),
-                    _ => clip.duration().max(0.75),
-                };
-
-                controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
-                controller.sync_cursor_silent(self.pos.x, self.pos.y, now_ms);
-                controller.trigger(clip);
-                match clip {
-                    ClipId::Meow => self.pending_meow = Some(0.65),
-                    ClipId::PawLeft | ClipId::PawRight => self.pending_pat = Some(false),
-                    ClipId::PawBoth => self.pending_pat = Some(true),
-                    _ => {}
-                }
-                self.pending_stimulus = Some(Stimulus::Tap);
+            PetInput::Cancel => {
+                self.cancel();
             }
-            PetInput::Wheel(delta) => {
+            PetInput::LeftDown(pt) => {
                 if cfg.pet_click_through {
                     return;
                 }
-                controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
-                controller.scroll(0.0, -(delta as f32), Some(now_ms));
-                self.tap_hold_s = self.tap_hold_s.max(0.9);
+                self.pressed = true;
+                self.dragging = false;
+                self.press_ptr = pt;
+                self.press_cat = self.pos;
+            }
+            PetInput::LeftMove(pt) => {
+                if !self.pressed {
+                    return;
+                }
+                let moved = dist(pt, self.press_ptr);
+                if !self.dragging && moved >= DRAG_THRESH_DIP * dpi_scale.max(0.75) {
+                    self.dragging = true;
+                    self.tap_hold_s = 0.0;
+                    self.brain.interrupt(self.pos);
+                    controller.reset_for_trip();
+                    controller.clear_modal_frozen_action(ClipId::Idle);
+                    controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
+                }
+                if self.dragging {
+                    // Pure direct move: follow cursor delta cleanly with zero extra animation!
+                    let raw = Point {
+                        x: self.press_cat.x + (pt.x - self.press_ptr.x),
+                        y: self.press_cat.y + (pt.y - self.press_ptr.y),
+                    };
+                    self.pos = clamp_point_to_areas(raw, areas, footprint);
+                    controller.teleport(self.pos.x, self.pos.y, now_ms);
+                }
+            }
+            PetInput::LeftUp(_pt) => {
+                if !self.pressed {
+                    return;
+                }
+                let was_dragging = self.dragging;
+                self.pressed = false;
+                self.dragging = false;
+                if was_dragging {
+                    // Stop cleanly right where the user placed the cat.
+                    self.brain.interrupt(self.pos);
+                    self.intent.target = self.pos;
+                    controller.teleport(self.pos.x, self.pos.y, now_ms);
+                    let (ax, ay) = controller.aim();
+                    self.leash = Point { x: ax, y: ay };
+                } else {
+                    // Click tap: wake if sleeping, else random [Meow, Loading, Purr360].
+                    if self.brain.wake_if_sleeping(self.pos) {
+                        controller.reset_for_trip();
+                        controller.clear_modal_frozen_action(ClipId::Wake);
+                        controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
+                        controller.trigger(ClipId::Wake);
+                        self.tap_hold_s = ClipId::Wake.duration();
+                    } else {
+                        let clip = self.next_tap_clip();
+                        self.tap_hold_s = match clip {
+                            ClipId::Loading => 2.6,
+                            ClipId::Purr360 => 2.4,
+                            _ => clip.duration().max(0.95),
+                        };
+                        controller.reset_for_trip();
+                        controller.clear_modal_frozen_action(clip);
+                        controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
+                        controller.trigger(clip);
+                        if clip == ClipId::Meow {
+                            self.pending_meow = Some(0.65);
+                        }
+                    }
+                }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
-        world: World<'_>,
+        areas: &[Area],
+        footprint: Point,
+        scale: f32,
         cfg: &AppConfig,
         controller: &mut CatController,
-        hovering_cat: bool,
         dt: f32,
         now_ms: f64,
     ) -> PetStepOut {
-        let scale = world.scale.max(0.25);
-        let prefs = cfg.pet_character();
-        let ptr_dist = dist(self.pos, world.pointer);
-        let ptr_moved = dist(world.pointer, self.last_pointer);
-        self.last_pointer = world.pointer;
+        let scale = scale.max(0.25);
 
-        self.attention_cooldown_s = (self.attention_cooldown_s - dt).max(0.0);
+        if self.dragging {
+            controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
+            controller.teleport(self.pos.x, self.pos.y, now_ms);
+            let out = controller.update(dt, Some(now_ms));
+            return PetStepOut {
+                x: self.pos.x,
+                y: self.pos.y,
+                pose: out.pose,
+                state: out.state,
+                purring: false,
+                meow_loud: None,
+                dragging: true,
+            };
+        }
+
         self.tap_hold_s = (self.tap_hold_s - dt).max(0.0);
 
-        // Keep CatController from auto-sleeping after 2.2s of stillness!
+        let prev_clip = self.intent.clip;
+        self.intent = self
+            .brain
+            .step(self.pos, areas, footprint, scale, dt, cfg.pet_nap);
+
         let brain_sleeping = matches!(self.intent.clip, ClipId::LieDown | ClipId::Sleep);
         if !brain_sleeping {
             controller.rest_schedule = Some([1.0e9, 1.0e9, 1.0e9]);
         }
 
-        // 1. Attention Mechanism: if cursor lingers or wiggles within ~260px for ~1s, go play!
-        let can_notice = cfg.pet_attention
-            && self.tap_hold_s <= 0.0
-            && self.attention == AttentionState::Idle
-            && self.attention_cooldown_s <= 0.0
-            && !brain_sleeping;
-
-        if can_notice && ptr_dist <= ATTENTION_RADIUS_LOGICAL * scale {
-            // Wiggling near the cat builds attention slightly faster than still hovering.
-            let boost = if ptr_moved > 2.5 * scale { 1.35 } else { 1.0 };
-            self.attention_dwell_s += dt * boost;
-            if self.attention_dwell_s >= ATTENTION_TRIGGER_S {
-                self.attention_dwell_s = 0.0;
-                self.attention = AttentionState::Approach { timer: 3.2 };
-                controller.alert();
+        if self.tap_hold_s <= 0.0 && self.intent.clip != prev_clip {
+            match self.intent.clip {
+                ClipId::LieDown => controller.nap(),
+                ClipId::Wake
+                | ClipId::Stretch
+                | ClipId::Roll
+                | ClipId::Purr360
+                | ClipId::Meow
+                | ClipId::PawLeft
+                | ClipId::PawRight
+                | ClipId::PawBoth
+                | ClipId::Sit => {
+                    controller.trigger(self.intent.clip);
+                }
+                _ => {}
             }
-        } else if self.attention == AttentionState::Idle {
-            self.attention_dwell_s = (self.attention_dwell_s - dt * 1.5).max(0.0);
         }
 
-        // 2. Drive either Attention interaction, Tap hold, or autonomous Brain!
-        let mut active_gaze = self.intent.gaze;
-        match self.attention {
-            AttentionState::Approach { mut timer } => {
-                timer -= dt;
-                let paw_dist = ATTENTION_PAW_DIST_LOGICAL * scale;
-                active_gaze = Some(world.pointer);
-                if ptr_dist > ATTENTION_RADIUS_LOGICAL * 2.2 * scale || timer <= 0.0 {
-                    self.finish_attention();
-                } else if ptr_dist <= paw_dist {
-                    self.start_attention_play(world.pointer, controller, now_ms);
+        let safe_pos = clamp_point_to_areas(self.pos, areas, footprint);
+        if dist(self.pos, safe_pos) > 1.0 {
+            self.pos = safe_pos;
+            controller.teleport(self.pos.x, self.pos.y, now_ms);
+            let (ax, ay) = controller.aim();
+            self.leash = Point { x: ax, y: ay };
+        }
+
+        let target = clamp_point_to_areas(self.intent.target, areas, footprint);
+        let moving =
+            self.tap_hold_s <= 0.0 && matches!(self.intent.clip, ClipId::Walk | ClipId::Run);
+
+        controller.lazy_input = true;
+        controller.gaze = None;
+
+        if moving {
+            let d = dist(self.leash, target);
+            if d > 4.0 * scale {
+                let speed = if self.intent.clip == ClipId::Run {
+                    300.0 * scale
                 } else {
-                    let speed = 240.0 * scale;
-                    let step = (speed * dt).min((ptr_dist - paw_dist * 0.7).max(0.0));
-                    let nx = (world.pointer.x - self.pos.x) / ptr_dist.max(1e-4);
-                    let ny = (world.pointer.y - self.pos.y) / ptr_dist.max(1e-4);
-                    let next = Point {
-                        x: self.pos.x + nx * step,
-                        y: self.pos.y + ny * step,
-                    };
-                    self.pos = clamp_to_areas(next, world.areas, world.footprint);
-                    self.attention = AttentionState::Approach { timer };
-                }
-                controller.lazy_input = true;
-                controller.gaze = active_gaze.map(|p| (p.x, p.y));
-                controller.pointer_move(self.pos.x, self.pos.y, Some(now_ms));
-            }
-            AttentionState::Orbit {
-                mut timer,
-                mut angle,
-                dir,
-            } => {
-                timer -= dt;
-                angle += dir * 2.4 * dt;
-                let orbit_r = 68.0 * scale;
-                let desired = Point {
-                    x: world.pointer.x + angle.cos() * orbit_r,
-                    y: world.pointer.y + angle.sin() * orbit_r,
+                    145.0 * scale
                 };
-                let safe = clamp_to_areas(desired, world.areas, world.footprint);
-                let d = dist(self.pos, safe);
-                let step = (230.0 * scale * dt).min(d);
-                if d > 1e-3 {
-                    self.pos.x += (safe.x - self.pos.x) / d * step;
-                    self.pos.y += (safe.y - self.pos.y) / d * step;
-                }
-                active_gaze = Some(world.pointer);
-                if timer <= 0.0 {
-                    self.finish_attention();
-                } else {
-                    self.attention = AttentionState::Orbit { timer, angle, dir };
-                }
-                controller.lazy_input = true;
-                controller.gaze = active_gaze.map(|p| (p.x, p.y));
-                controller.pointer_move(self.pos.x, self.pos.y, Some(now_ms));
+                let step = (speed * dt).min(d);
+                self.leash.x += (target.x - self.leash.x) / d.max(1e-4) * step;
+                self.leash.y += (target.y - self.leash.y) / d.max(1e-4) * step;
             }
-            AttentionState::Play { mut timer, clip: _ } => {
-                timer -= dt;
-                active_gaze = Some(world.pointer);
-                if timer <= 0.0 {
-                    self.finish_attention();
-                } else {
-                    self.attention = AttentionState::Play {
-                        timer,
-                        clip: ClipId::Idle,
-                    };
-                }
-                controller.lazy_input = true;
-                controller.gaze = active_gaze.map(|p| (p.x, p.y));
-                controller.pointer_move(self.pos.x, self.pos.y, Some(now_ms));
-            }
-            AttentionState::Idle => {
-                // Autonomous Brain decision cadence (~5 Hz or on stimulus).
-                self.decide_accum += dt;
-                let event = if let Some(s) = self.pending_stimulus.take() {
-                    Some(s)
-                } else if self.decide_accum >= BRAIN_DECIDE_PERIOD_S {
-                    if hovering_cat && !cfg.pet_click_through {
-                        Some(Stimulus::Hover)
-                    } else {
-                        Some(Stimulus::None)
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(ev) = event {
-                    self.decide_accum = 0.0;
-                    let w_brain = World {
-                        center: self.pos,
-                        ..world
-                    };
-                    let prev_clip = self.intent.clip;
-                    self.intent = self.brain.decide(w_brain, prefs, ev);
-
-                    // Enforce sleepy=0 safety guard at runtime boundary as well.
-                    if cfg.pet_sleepy == 0
-                        && matches!(self.intent.clip, ClipId::LieDown | ClipId::Sleep)
-                    {
-                        self.intent.clip = ClipId::Idle;
-                    }
-
-                    if self.tap_hold_s <= 0.0 && self.intent.clip != prev_clip {
-                        match self.intent.clip {
-                            ClipId::LieDown => controller.nap(),
-                            ClipId::Wake
-                            | ClipId::Stretch
-                            | ClipId::Roll
-                            | ClipId::PawLeft
-                            | ClipId::PawRight
-                            | ClipId::Meow
-                            | ClipId::Purr360 => {
-                                controller.trigger(self.intent.clip);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                // Clamp position inside currently selected monitor areas (e.g. if screen mode changed).
-                let safe_pos = clamp_to_areas(self.pos, world.areas, world.footprint);
-                if dist(self.pos, safe_pos) > 1.0 {
-                    self.pos = safe_pos;
-                }
-
-                // Smooth locomotion toward Brain's target (paused while tap animation plays).
-                let target = clamp_to_areas(self.intent.target, world.areas, world.footprint);
-                let d = dist(self.pos, target);
-                let moving = self.tap_hold_s <= 0.0
-                    && matches!(self.intent.clip, ClipId::Walk | ClipId::Run);
-                if moving && d > 4.0 * scale {
-                    let speed = if self.intent.clip == ClipId::Run {
-                        300.0 * scale
-                    } else {
-                        135.0 * scale
-                    };
-                    let step = (speed * dt).min(d);
-                    let nx = (target.x - self.pos.x) / d.max(1e-4);
-                    let ny = (target.y - self.pos.y) / d.max(1e-4);
-                    self.pos.x += nx * step;
-                    self.pos.y += ny * step;
-                    self.vel = Point {
-                        x: nx * speed,
-                        y: ny * speed,
-                    };
-                } else {
-                    self.vel = Point::default();
-                }
-
-                // Curious gaze when cursor is within attention neighborhood.
-                if cfg.pet_attention && ptr_dist <= ATTENTION_RADIUS_LOGICAL * scale {
-                    active_gaze = Some(world.pointer);
-                }
-
-                controller.lazy_input = true;
-                controller.gaze = active_gaze.map(|p| (p.x, p.y));
-                controller.pointer_move(self.pos.x, self.pos.y, Some(now_ms));
-            }
+            controller.pointer_move(self.leash.x, self.leash.y, Some(now_ms));
+        } else {
+            let (ax, ay) = controller.aim();
+            self.leash = Point { x: ax, y: ay };
         }
 
         let out = controller.update(dt, Some(now_ms));
-        let mut pose = out.pose;
-        let calm_motion = Motion {
-            stage: Stage::Ground,
-            ground: self.pos,
-            height: 0.0,
-            tilt_rad: 0.0,
-            velocity: self.vel,
-            vz: 0.0,
-            impact: 0.0,
-            dizzy: false,
-        };
-
-        // Subtle living AG-03 overlays (breathe + tap blink).
-        self.ambient_timer += dt;
-        pose = Overlay::apply(
-            pose,
-            Layer {
-                gesture: Gesture::Breathe,
-                elapsed: self.ambient_timer,
-                progress: (self.ambient_timer * 0.35).fract(),
-                weight: 0.42,
-                motion: calm_motion,
-            },
-        );
-        if self.blink_active {
-            self.blink_elapsed += dt;
-            let prog = (self.blink_elapsed / 0.18).clamp(0.0, 1.0);
-            pose = Overlay::apply(
-                pose,
-                Layer {
-                    gesture: Gesture::Blink,
-                    elapsed: self.blink_elapsed,
-                    progress: prog,
-                    weight: 1.0,
-                    motion: calm_motion,
-                },
-            );
-            if self.blink_elapsed >= 0.18 {
-                self.blink_active = false;
-            }
-        }
-
+        self.pos = Point { x: out.x, y: out.y };
         PetStepOut {
             x: out.x,
             y: out.y,
-            pose,
+            pose: out.pose,
             state: out.state,
             purring: out.state == ClipId::Purr360,
             meow_loud: self.pending_meow.take(),
-            pat_both: self.pending_pat.take(),
+            dragging: false,
         }
-    }
-
-    fn start_attention_play(
-        &mut self,
-        pointer: Point,
-        controller: &mut CatController,
-        now_ms: f64,
-    ) {
-        // 7 lively attention interactions: PawLeft, PawRight, PawBoth, Meow, Purr360, Roll, Orbit!
-        let choice = self.pick_non_repeating(7, self.last_attention_idx);
-        self.last_attention_idx = choice;
-        if choice == 6 {
-            let angle = (self.pos.y - pointer.y).atan2(self.pos.x - pointer.x);
-            let dir = if (self.next_rand() & 1) == 0 { 1.0 } else { -1.0 };
-            self.attention = AttentionState::Orbit {
-                timer: ORBIT_DURATION_S,
-                angle,
-                dir,
-            };
-            return;
-        }
-        let clip = match choice {
-            0 => ClipId::PawLeft,
-            1 => ClipId::PawRight,
-            2 => ClipId::PawBoth,
-            3 => ClipId::Meow,
-            4 => ClipId::Purr360,
-            _ => ClipId::Roll,
-        };
-        let dur = match clip {
-            ClipId::Roll => 1.35,
-            ClipId::Purr360 => 2.2,
-            _ => clip.duration().max(0.75),
-        };
-        controller.sync_cursor_silent(self.pos.x, self.pos.y, now_ms);
-        controller.trigger(clip);
-        match clip {
-            ClipId::Meow => self.pending_meow = Some(0.55),
-            ClipId::PawLeft | ClipId::PawRight => self.pending_pat = Some(false),
-            ClipId::PawBoth => self.pending_pat = Some(true),
-            _ => {}
-        }
-        self.attention = AttentionState::Play { timer: dur, clip };
-    }
-
-    fn finish_attention(&mut self) {
-        self.attention = AttentionState::Idle;
-        self.attention_dwell_s = 0.0;
-        self.attention_cooldown_s =
-            self.rand_range(ATTENTION_COOLDOWN_LO_S, ATTENTION_COOLDOWN_HI_S);
     }
 }
 
-fn clamp_to_areas(p: Point, areas: &[crate::contracts::Area], fp: Point) -> Point {
-    if areas.is_empty() {
-        return p;
-    }
-    let fx = fp.x.max(0.0);
-    let fy = fp.y.max(0.0);
-    let mut best = p;
-    let mut best_d = f32::INFINITY;
-    for a in areas {
-        let lo_x = a.min.x + fx;
-        let hi_x = (a.max.x - 1.0 - fx).max(lo_x);
-        let lo_y = a.min.y + fy;
-        let hi_y = (a.max.y - 1.0 - fy).max(lo_y);
-        let cand = Point {
-            x: p.x.clamp(lo_x, hi_x),
-            y: p.y.clamp(lo_y, hi_y),
-        };
-        let d = dist(p, cand);
-        if d < best_d {
-            best_d = d;
-            best = cand;
-        }
-    }
-    best
-}
-
-/// Checks if a screen-space cursor `(cx, cy)` hits the cat's solid body silhouette in `pixmap`
-/// (with a small 3px tolerance), ignoring transparent regions and soft semi-transparent ground shadow.
+/// Checks if a screen-space cursor `(cx, cy)` hits the cat's solid body silhouette in `pixmap`.
 pub(super) fn hit_test_pixmap(
     pixmap: &Pixmap,
     win_origin: (i32, i32),
@@ -592,7 +343,6 @@ fn dist(a: Point, b: Point) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contracts::Area;
     use crate::render::{CatRenderer, DrawOpts, ANCHOR_X, ANCHOR_Y, CANVAS_H, CANVAS_W};
     use crate::rig::CoatKind;
     use tiny_skia::Transform;
@@ -604,22 +354,10 @@ mod tests {
         }]
     }
 
-    fn world<'a>(now: f64, dt: f32, center: Point, pointer: Point, areas: &'a [Area]) -> World<'a> {
-        World {
-            now,
-            dt,
-            scale: 1.0,
-            center,
-            pointer,
-            areas,
-            footprint: Point { x: 40.0, y: 40.0 },
-            rest: Point { x: 1840.0, y: 960.0 },
-        }
-    }
-
     #[test]
-    fn tap_plays_non_repeating_random_animations() {
+    fn tap_only_plays_meow_loading_or_purr360_non_repeating() {
         let areas = screen();
+        let fp = Point { x: 40.0, y: 40.0 };
         let cfg = AppConfig::default();
         let start = Point { x: 500.0, y: 500.0 };
         let mut rt = PetRuntime::new(start, 42);
@@ -627,97 +365,45 @@ mod tests {
         cat.set_bounds_rect(0.0, 0.0, 1920.0, 1040.0);
 
         let mut seen = Vec::new();
-        for i in 0..10 {
-            let t = i as f64 * 2.0;
-            rt.handle_input(
-                PetInput::Tap(start),
-                world(t, 0.016, start, start, &areas),
-                &cfg,
-                &mut cat,
-                t * 1000.0,
-            );
-            let out = rt.step(
-                world(t + 0.016, 0.016, start, start, &areas),
-                &cfg,
-                &mut cat,
-                true,
-                0.016,
-                (t + 0.016) * 1000.0,
+        for i in 0..9 {
+            let ms = i as f64 * 3000.0;
+            rt.handle_input(PetInput::LeftDown(start), &areas, fp, 1.0, &cfg, &mut cat, ms);
+            rt.handle_input(PetInput::LeftUp(start), &areas, fp, 1.0, &cfg, &mut cat, ms + 40.0);
+            let out = rt.step(&areas, fp, 1.0, &cfg, &mut cat, 0.016, ms + 56.0);
+            assert!(
+                matches!(out.state, ClipId::Meow | ClipId::Loading | ClipId::Purr360),
+                "tap must only play Meow/Loading/Purr360, got {:?}",
+                out.state
             );
             seen.push(out.state);
         }
-        // Consecutive taps must never repeat the same clip, and multiple distinct clips appear.
         for pair in seen.windows(2) {
-            assert_ne!(pair[0], pair[1], "consecutive taps should not repeat: {seen:?}");
+            assert_ne!(pair[0], pair[1], "consecutive taps should not repeat");
         }
-        let unique: std::collections::HashSet<_> = seen.iter().copied().collect();
-        assert!(unique.len() >= 3, "tap pool should vary across animations: {seen:?}");
     }
 
     #[test]
-    fn attention_mechanism_engages_nearby_cursor_and_cools_down() {
+    fn left_drag_is_pure_direct_move_without_extra_animation() {
         let areas = screen();
+        let fp = Point { x: 40.0, y: 40.0 };
         let cfg = AppConfig::default();
-        let start = Point { x: 500.0, y: 500.0 };
-        let mut rt = PetRuntime::new(start, 99);
+        let start = Point { x: 400.0, y: 400.0 };
+        let mut rt = PetRuntime::new(start, 11);
         let mut cat = CatController::new(start.x, start.y, 1.0);
         cat.set_bounds_rect(0.0, 0.0, 1920.0, 1040.0);
 
-        // Hover/wiggle cursor ~180px away from cat for >1s -> triggers Attention Approach -> Play/Orbit.
-        let mut engaged = false;
-        let mut interacted = false;
-        for i in 0..240 {
-            let t = i as f64 * (1.0 / 30.0);
-            let ptr = Point {
-                x: 680.0 + ((i % 6) as f32 - 2.5) * 6.0,
-                y: 500.0,
-            };
-            let _ = rt.step(
-                world(t, 1.0 / 30.0, rt.pos, ptr, &areas),
-                &cfg,
-                &mut cat,
-                false,
-                1.0 / 30.0,
-                t * 1000.0,
-            );
-            if rt.attention != AttentionState::Idle {
-                engaged = true;
-            }
-            if matches!(rt.attention, AttentionState::Play { .. } | AttentionState::Orbit { .. }) {
-                interacted = true;
-            }
-        }
-        assert!(engaged && interacted, "nearby cursor should attract pet to approach and interact");
-    }
+        rt.handle_input(PetInput::LeftDown(start), &areas, fp, 1.0, &cfg, &mut cat, 0.0);
+        let dest = Point { x: 750.0, y: 620.0 };
+        rt.handle_input(PetInput::LeftMove(dest), &areas, fp, 1.0, &cfg, &mut cat, 16.0);
+        let mid = rt.step(&areas, fp, 1.0, &cfg, &mut cat, 0.016, 32.0);
+        assert!(mid.dragging);
+        assert!((mid.x - dest.x).abs() < 1.0 && (mid.y - dest.y).abs() < 1.0);
+        assert_eq!(mid.state, ClipId::Idle, "drag must be pure displacement with no extra animation");
 
-    #[test]
-    fn sleepy_zero_stays_awake_with_cat_controller() {
-        let areas = screen();
-        let mut cfg = AppConfig::default();
-        cfg.pet_sleepy = 0;
-        cfg.pet_attention = false;
-        let start = Point { x: 600.0, y: 500.0 };
-        let mut rt = PetRuntime::new(start, 7);
-        let mut cat = CatController::new(start.x, start.y, 1.0);
-        cat.set_bounds_rect(0.0, 0.0, 1920.0, 1040.0);
-
-        for i in 0..600 {
-            // 30 seconds of stillness (far longer than CatController's 2.2s default auto-sleep)
-            let t = i as f64 * 0.05;
-            let out = rt.step(
-                world(t, 0.05, rt.pos, Point { x: 50.0, y: 50.0 }, &areas),
-                &cfg,
-                &mut cat,
-                false,
-                0.05,
-                t * 1000.0,
-            );
-            assert!(
-                !matches!(out.state, ClipId::LieDown | ClipId::Sleep),
-                "sleepy=0 pet fell asleep at t={t:.2}s with state {:?}",
-                out.state
-            );
-        }
+        rt.handle_input(PetInput::LeftUp(dest), &areas, fp, 1.0, &cfg, &mut cat, 48.0);
+        let after = rt.step(&areas, fp, 1.0, &cfg, &mut cat, 0.016, 64.0);
+        assert!(!after.dragging);
+        assert!((after.x - dest.x).abs() < 1.0 && (after.y - dest.y).abs() < 1.0);
     }
 
     #[test]
