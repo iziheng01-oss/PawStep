@@ -34,6 +34,14 @@ impl CursorMode {
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub scale: f32,
+    pub lazy: bool,
+    pub patience: i32,
+    pub speed: i32,
+    pub radius: i32,
+    pub playful: bool,
+    pub economy: bool,
+    pub dot_scale: f32,
+    pub dot_style: u8,
     pub coat: CoatKind,
     pub cursor_mode: CursorMode,
     pub click_ripple: bool,
@@ -45,6 +53,14 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            lazy: true,
+            patience: 60,
+            speed: 100,
+            radius: 100,
+            playful: true,
+            economy: true,
+            dot_scale: 1.0,
+            dot_style: 0,
             coat: CoatKind::Black,
             cursor_mode: CursorMode::ReplaceDot,
             click_ripple: true,
@@ -87,11 +103,26 @@ impl AppConfig {
                 let k = k.trim();
                 let v = v.trim();
                 match k {
+                    "lazy" => cfg.lazy = parse_bool(v, true),
+                    "patience" => cfg.patience = v.parse::<i32>().unwrap_or(60).clamp(0, 100),
+                    "speed" => cfg.speed = v.parse::<i32>().unwrap_or(100).clamp(20, 200),
+                    "radius" => cfg.radius = v.parse::<i32>().unwrap_or(100).clamp(20, 300),
+                    "playful" => cfg.playful = parse_bool(v, true),
+                    "economy" => cfg.economy = parse_bool(v, true),
                     "scale" => {
                         if let Ok(s) = v.parse::<f32>() {
                             cfg.scale = s.clamp(0.5, 2.5);
                         }
                     }
+                    "dot_scale" => {
+                        cfg.dot_scale = v
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|n| n.is_finite())
+                            .unwrap_or(1.0)
+                            .clamp(0.3, 6.0)
+                    }
+                    "dot_style" => cfg.dot_style = v.parse::<u8>().unwrap_or(0).min(3),
                     "coat" => cfg.coat = CoatKind::from_id(v),
                     "cursor_mode" => cfg.cursor_mode = CursorMode::from_id(v),
                     "click_ripple" => cfg.click_ripple = parse_bool(v, true),
@@ -112,15 +143,19 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "# Cat Cursor v0.4 configuration\nscale={:.2}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
-            self.scale,
+            "# Cat Cursor v0.4 configuration\nscale={:.2}\ndot_scale={:.5}\ndot_style={}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
+            self.scale, self.dot_scale, self.dot_style,
             self.coat.id(),
             self.cursor_mode.id(),
             self.click_ripple,
             self.sound_enabled,
             self.pause_in_fullscreen,
         );
-        let _ = fs::write(path, body);
+        let behavior = format!(
+            "lazy={}\npatience={}\nspeed={}\nradius={}\nplayful={}\neconomy={}\n",
+            self.lazy, self.patience, self.speed, self.radius, self.playful, self.economy
+        );
+        let _ = fs::write(path, body + &behavior);
     }
 }
 

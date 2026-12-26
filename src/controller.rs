@@ -715,6 +715,12 @@ pub struct CatController {
     wake_hop: f32,
     air_hop: f32,
     quiet_t: f32,
+    pub rest_schedule: Option<[f32;3]>,
+    pub gaze: Option<(f32,f32)>,
+    pub lazy_input:bool,
+    pub real_click:Option<(f32,f32)>,
+    pub flourish:f32,
+    pub stretch_idle:bool,
     anchor_px: f32,
     anchor_py: f32,
     wake_slop: f32,
@@ -818,6 +824,7 @@ impl CatController {
             wake_hop: 0.0,
             air_hop: 0.0,
             quiet_t: 0.0,
+            rest_schedule:None,gaze:None,lazy_input:false,real_click:None,flourish:0.,stretch_idle:false,
             anchor_px: start_x,
             anchor_py: start_y,
             wake_slop: 0.0,
@@ -889,7 +896,31 @@ impl CatController {
         self.reported_state
     }
 
-    #[cfg(test)]
+    pub fn reset_gestures(&mut self){
+        self.shake.reset(); self.shake_read=ShakeRead::default(); self.pending_shake=None;
+        self.hold_w=0.; self.shake_armed=true; self.shake_latched=false;
+        self.hist.clear();self.real_click=None;
+    }
+    pub fn reset_for_trip(&mut self){
+        self.reset_gestures(); self.dash=None; self.dash_clicks=None; self.grab=None;
+        self.strike=None;self.strike_queue.clear();self.pending_rest=None;self.circle_demo=None;
+        self.turn_target=None;self.loading_demo_ms=0.;self.roll.until_ms=-1e9;self.roll.demo_ms=-1e9;
+        self.set_loading(false);self.meow=None;self.quiet_t=0.;self.flourish=0.;self.gaze=None;
+        self.rest_schedule=Some([9999.;3]);
+    }
+    pub fn nap(&mut self){
+        self.reset_for_trip(); self.rest_schedule=Some([0.;3]);self.anchor_px=self.cur_x;self.anchor_py=self.cur_y;
+        self.enter_rest(ClipId::LieDown);
+    }
+    pub fn aim(&self)->(f32,f32){(self.cur_x,self.cur_y)}
+    pub fn real_motion(&mut self,x:f32,y:f32,t:f64)->bool{
+        if self.shake.add(x,y,t,self.dpi_scale){ self.check_shake(t); }
+        self.pending_shake.is_some()
+    }
+    pub fn alert(&mut self){
+        self.interrupt_rest(true);
+        self.quiet_t=0.;
+    }
     pub fn root_screen(&self) -> (f32, f32) {
         (self.gx_to_px(self.root_x), self.gz_to_py(self.root_z))
     }
@@ -1133,7 +1164,7 @@ impl CatController {
             None => 1e9,
         };
         let dpi = self.dpi_scale;
-        let jumped = step > JUMP_PX * dpi && (dt_ms > 70.0 || !self.cur_seen);
+        let jumped = self.rest_schedule.is_none() && step > JUMP_PX * dpi && (dt_ms > 70.0 || !self.cur_seen);
         self.cur_x = x;
         self.cur_y = y;
         self.cur_t = Some(m);
@@ -1152,13 +1183,14 @@ impl CatController {
                 self.circle_demo = None;
             }
         }
-        if !(jumped || self.circle_demo.is_some()) && self.shake.add(x, y, m, dpi) {
+        if self.rest_schedule.is_none() && !(jumped || self.circle_demo.is_some()) && self.shake.add(x, y, m, dpi) {
             self.check_shake(m);
         }
     }
 
     fn check_shake(&mut self, t_ms: f64) {
         let q = self.shake.read(t_ms, self.dpi_scale);
+        if self.lazy_input && q.len>240.*self.dpi_scale {self.shake_read=ShakeRead::default();return;}
         self.shake_read = q;
         if q.n >= 2 {
             self.last_shake_n_ms = t_ms;
@@ -1286,7 +1318,7 @@ impl CatController {
                 cz: 0.0,
             });
             self.strike_queue.clear();
-        } else if self.strike_queue.len() < 3 {
+        } else if self.rest_schedule.is_some(){return;} else if self.strike_queue.len() < 3 {
             self.strike_queue.push(side);
         } else {
             self.strike_queue[2] = side;
@@ -1770,6 +1802,7 @@ impl CatController {
 
     /// Advance the entire 1:1 cat controller by `dt` seconds (`W`).
     pub fn update(&mut self, dt_raw: f32, now_ms_opt: Option<f64>) -> FrameOutput {
+        let [sit_at,lie_at,sleep_at]=self.rest_schedule.unwrap_or([SIT_AFTER,SLEEP_AFTER,0.]);
         let mut dt = clamp(dt_raw, 0.0, 0.05);
         self.now_ms = match now_ms_opt {
             Some(t) if t.is_finite() => t,
@@ -1947,9 +1980,9 @@ impl CatController {
                 self.action.t += dt / dur;
                 if moved || (want_load && self.strike.is_none()) {
                     self.interrupt_rest(cur_moved > RUN_WAKE_PX || cur_spd > 260.0 || want_load);
-                } else if c == ClipId::LieDown && self.action.t >= 1.0 {
+                } else if c == ClipId::LieDown && self.action.t >= 1.0 && self.quiet_t >= sleep_at {
                     self.switch_action(ClipId::Sleep, 0.05, 0.0);
-                } else if c == ClipId::Sit && self.quiet_t > SLEEP_AFTER {
+                } else if c == ClipId::Sit && self.quiet_t > lie_at {
                     self.switch_action(ClipId::LieDown, 0.12, self.facts.sit_at);
                 }
             }
@@ -2003,7 +2036,7 @@ impl CatController {
             self.quiet_t = self.quiet_t.min(0.05);
         }
 
-        let hold_active = self.grab.is_none()
+        let hold_active = !self.lazy_input && self.grab.is_none()
             && self.shake_read.n >= 2
             && !self.action.name.is_shake()
             && self.circle_demo.is_none();
@@ -2292,7 +2325,7 @@ impl CatController {
                 if self.quiet_t > 0.22 {
                     self.switch_action(ClipId::Loading, 0.3, 0.0);
                 }
-            } else if self.quiet_t > SIT_AFTER {
+            } else if self.quiet_t > sit_at {
                 self.switch_action(ClipId::Sit, 0.34, 0.0);
             }
         }
@@ -2554,6 +2587,19 @@ impl CatController {
 
         // Ground-locked foot stepping & paw aim IK (`X`)
         self.step_feet(&mut pose, dt, sq_name, active_paws, extra_y);
+        if self.flourish>0.0 && matches!(sq_name,ClipId::Sit|ClipId::Idle|ClipId::Sleep){
+            let wave=(self.flourish*PI).sin();
+            if self.stretch_idle{
+                pose.leg_fl.z+=wave*6.;
+                pose.leg_fr.z+=wave*4.;
+                pose.leg_fl.curl+=wave*0.15;
+                pose.root.y+=wave*1.3;
+            }else{
+                pose.head.yaw+=wave*(TAU*self.flourish).sin()*0.48;
+            }
+            pose.head.roll+=wave*0.11;
+            pose.root.y+=wave*1.8;
+        }
         pose.root.yaw += self.yaw;
 
         // Reported high-level state
@@ -2592,8 +2638,8 @@ impl CatController {
                 r.now = false;
                 self.events.push(ControllerEvent::Hit {
                     side: r.side,
-                    x: self.cur_x,
-                    y: self.cur_y,
+                    x: self.real_click.map_or(self.cur_x,|p|p.0),
+                    y: self.real_click.map_or(self.cur_y,|p|p.1),
                 });
             }
         }
@@ -2621,8 +2667,8 @@ impl CatController {
         if r.t >= self.facts.hit && !r.hit {
             r.hit = true;
             r.now = true;
-            r.hx = self.target_x;
-            r.hz = self.target_z;
+            r.hx = self.real_click.map_or(self.target_x,|p|p.0/self.scale);
+            r.hz = self.real_click.map_or(self.target_z,|p|p.1/(self.scale*SE));
         }
         if !self.strike_queue.is_empty() && r.hit && !r.now && r.t > self.facts.hit + 0.08 {
             let next_side = self.strike_queue.remove(0);
@@ -2641,7 +2687,7 @@ impl CatController {
             self.start_blend(0.07);
         }
         if r.t >= 1.0 {
-            self.strike = None;
+            self.strike = None;self.real_click=None;
             self.quiet_t = 0.0;
             return;
         }
@@ -2797,6 +2843,7 @@ impl CatController {
         pose.tail.curl_side -= ra * 1.5;
         pose.tail.curl_up += soft_clamp(aa * 0.05, 0.3);
 
+        let (qx,qz)=self.gaze.map(|(x,y)|(self.px_to_gx(x),self.py_to_gz(y))).unwrap_or((qx,qz));
         let gx = qx + s_vx * LOOK_LEAD - self.root_x;
         let gz = qz + s_vz * LOOK_LEAD - self.root_z;
         let dist = gx.hypot(gz);
@@ -2956,8 +3003,8 @@ impl CatController {
                     let ev = 0.25 / active_paws.len() as f32;
                     let nq = smoothstep(0.12, self.facts.hit, r.t) * (1.0 - smoothstep(0.56, 0.86, r.t));
                     let pa = pz + 1.8;
-                    let tx = if r.hit { r.hx } else { self.target_x };
-                    let tz = if r.hit { r.hz } else { self.target_z };
+                    let tx = if r.hit {r.hx} else {self.real_click.map_or(self.target_x,|p|p.0/self.scale)};
+                    let tz = if r.hit {r.hz} else {self.real_click.map_or(self.target_z,|p|p.1/(self.scale*SE))};
                     let mut dx = tx - (self.root_x + px * cy + pa * sy);
                     let mut dz = tz - (self.root_z - px * sy + pa * cy);
                     let d = dx.hypot(dz);

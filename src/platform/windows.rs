@@ -37,7 +37,7 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_LBUTTON,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey,   VK_LBUTTON,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -48,21 +48,21 @@ use windows::Win32::UI::Shell::{
     NIM_DELETE, NOTIFYICONDATAW, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CopyIcon, CreateIconIndirect,
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
+     CallNextHookEx, ChangeWindowMessageFilterEx, CopyIcon, CreateIconIndirect,
+     CreateWindowExW, DefWindowProcW, DestroyIcon,  DestroyWindow,
     DispatchMessageW, GetCursorInfo, GetCursorPos, GetSystemMetrics, IsWindow, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetSystemCursor, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    CURSORINFO, HC_ACTION, HCURSOR, HHOOK, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
-    IDC_WAIT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW,  SetSystemCursor, SetWindowPos, SetWindowsHookExW,
+    ShowWindow, SystemParametersInfoW,  TranslateMessage, UnhookWindowsHookEx,
+    CURSORINFO, HC_ACTION, HCURSOR, HHOOK, HICON, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
+    IDC_WAIT,    MSG, MSGFLT_ALLOW,
     MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, OCR_HAND, OCR_NORMAL, PM_REMOVE, QS_ALLINPUT,
     RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPI_SETCURSORS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_DESTROY,
-    WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NULL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+      ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_DESTROY,
+    WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL,
     WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -82,6 +82,9 @@ const BASE_RENDER_SCALE: f32 = 1.16;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const HOTKEY_PAUSE: i32 = 1;
+static REST_KEY:AtomicBool=AtomicBool::new(false);
+#[path="duty.rs"] mod duty;
+use duty::{Duty,Phase};
 
 // Tray Menu Command IDs
 const CMD_COAT_BLACK: u32 = 101;
@@ -121,6 +124,7 @@ const CMD_QUIT: u32 = 999;
 
 /// Lock-free flags bridged between `wnd_proc` and the main loop.
 static CURSOR_REPLACED: AtomicBool = AtomicBool::new(false);
+static OPEN_SETTINGS:AtomicBool=AtomicBool::new(false);
 static PENDING_TRAY_MENU: AtomicBool = AtomicBool::new(false);
 static PENDING_TOGGLE_PAUSE: AtomicBool = AtomicBool::new(false);
 static PENDING_RECREATE_TRAY: AtomicBool = AtomicBool::new(false);
@@ -236,10 +240,10 @@ impl WheelDeduplicator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RawMouseEvent {
-    LeftDown,
+    LeftDown(i32,i32),
     LeftUp,
-    RightDown,
-    MiddleDown,
+    RightDown(i32,i32),
+    MiddleDown(i32,i32),
     Wheel(i32),
     HWheel(i32),
 }
@@ -511,7 +515,16 @@ impl VolumeWatcher {
     }
 }
 
+#[path="chase.rs"]
+mod chase;
 struct WinApp {
+    duty:Duty,
+    chase:chase::Chase,
+    last_draw:f64,
+    render_due:f64,
+    pointer_dpi:f32,
+    pointer_pos:(f32,f32),
+    last_move:f64,
     hwnd: HWND,
     away_hwnd: HWND,
     config: AppConfig,
@@ -522,7 +535,7 @@ struct WinApp {
     buffer: LayeredBuffer,
     away_buffer: LayeredBuffer,
     tray_icon: HICON,
-    dot_cursor_template: Option<HICON>,
+    dot_position: (i32,i32), dot_cache: Option<(u32,u8,u32)>,
     hidden_cursor_template: Option<HICON>,
     volume: VolumeWatcher,
     start_instant: Instant,
@@ -556,7 +569,7 @@ impl WinApp {
         let buffer = LayeredBuffer::new(px_w, px_h)?;
         let away_buffer = LayeredBuffer::new(away_dim, away_dim)?;
         let tray_icon = create_hicon_from_pixmap(&render_tray_icon(32), true, 0, 0)?;
-        let dot_cursor_template = create_dot_cursor().ok();
+
         let hidden_cursor_template = create_hidden_cursor().ok();
 
         let mut controller = CatController::new(sx, sy, total_scale);
@@ -567,6 +580,8 @@ impl WinApp {
         let audio = AudioEngine::new(config.sound_enabled);
 
         let mut app = Self {
+            duty:Duty::load(),
+            chase:chase::Chase::new((sx,sy)),last_draw:-1e6,render_due:0.,pointer_dpi:dpi_scale,pointer_pos:(sx,sy),last_move:0.,
             hwnd,
             away_hwnd,
             config,
@@ -577,7 +592,7 @@ impl WinApp {
             buffer,
             away_buffer,
             tray_icon,
-            dot_cursor_template,
+            dot_position:(0,0), dot_cache: None,
             hidden_cursor_template,
             volume: VolumeWatcher::new(),
             start_instant: Instant::now(),
@@ -600,6 +615,9 @@ impl WinApp {
         };
 
         app.ensure_tray_icon();
+        app.set_capture();
+        for i in 0..2{app.bind(i,app.duty.keys[i]);}
+        if app.duty.off{app.begin_trip(true);}
         app.sync_cursor_replacement();
         Ok(app)
     }
@@ -626,7 +644,7 @@ impl WinApp {
         let want_away = away_buffer_dim(self.dpi_scale);
         if self.away_buffer.width != want_away {
             if let Ok(new_away) = LayeredBuffer::new(want_away, want_away) {
-                self.away_buffer = new_away;
+                self.away_buffer = new_away; self.dot_cache=None;
             }
         }
     }
@@ -676,7 +694,7 @@ impl WinApp {
     }
 
     fn sync_cursor_replacement(&mut self) {
-        let active = !self.paused && !self.hidden_by_fullscreen;
+        let active = !self.paused && !self.hidden_by_fullscreen && !self.duty.active();
         let desired_mode = if active {
             self.config.cursor_mode
         } else {
@@ -691,7 +709,7 @@ impl WinApp {
 
         if !CURSOR_REPLACED.load(Ordering::SeqCst) || self.last_mode_applied != desired_mode {
             let template = match desired_mode {
-                CursorMode::ReplaceDot => self.dot_cursor_template,
+                CursorMode::ReplaceDot => self.hidden_cursor_template,
                 CursorMode::HideCursor => self.hidden_cursor_template,
                 CursorMode::Follow => None,
             };
@@ -732,6 +750,7 @@ impl WinApp {
             let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
         if !show {
+            if self.config.lazy {self.chase.reset(self.controller.aim());self.controller.reset_gestures();}
             self.set_away_visibility(false);
             self.away_dot_alpha = 0.0;
             self.left_down = false;
@@ -747,6 +766,10 @@ impl WinApp {
         self.sync_cursor_replacement();
     }
 
+    fn cancel_drag(&mut self){
+        self.left_down=false;
+        if self.dragging{self.controller.drop_grab();self.dragging=false;}
+    }
     fn process_queued_mouse_events(&mut self) {
         let events: Vec<RawMouseEvent> = if let Ok(mut q) = MOUSE_QUEUE.lock() {
             if q.events.is_empty() {
@@ -757,18 +780,26 @@ impl WinApp {
             return;
         };
 
-        if self.paused || self.hidden_by_fullscreen {
+        if self.duty.active()||self.paused || self.hidden_by_fullscreen {
             return;
         }
         let (cx, cy) = query_cursor_pos();
         let now_ms = self.now_ms();
+        if panel::parking(cx,cy,self.total_scale()).is_some(){
+            self.cancel_drag();return;
+        }
+        let scale=self.total_scale();
+        self.render_due=0.;
         for ev in events {
             match ev {
-                RawMouseEvent::LeftDown => {
+                RawMouseEvent::LeftDown(x,y) => {
+                    let (cx,cy)=if self.config.lazy{(x as f32,y as f32)}else{(cx,cy)};
                     self.left_down = true;
                     self.drag_origin = (cx, cy);
                     self.dragging = false;
-                    self.controller.press(PawSide::Left, Some(cx), Some(cy), Some(now_ms));
+                    if self.config.lazy{
+                        self.chase.click(&mut self.controller,PawSide::Left,(cx,cy),scale,now_ms);
+                    }else{self.controller.press(PawSide::Left, Some(cx), Some(cy), Some(now_ms));}
                 }
                 RawMouseEvent::LeftUp => {
                     self.left_down = false;
@@ -777,11 +808,17 @@ impl WinApp {
                         self.controller.drop_grab();
                     }
                 }
-                RawMouseEvent::RightDown => {
-                    self.controller.press(PawSide::Right, Some(cx), Some(cy), Some(now_ms));
+                RawMouseEvent::RightDown(x,y) => {
+                    let (cx,cy)=if self.config.lazy{(x as f32,y as f32)}else{(cx,cy)};
+                    if self.config.lazy{
+                        self.chase.click(&mut self.controller,PawSide::Right,(cx,cy),scale,now_ms);
+                    }else{self.controller.press(PawSide::Right, Some(cx), Some(cy), Some(now_ms));}
                 }
-                RawMouseEvent::MiddleDown => {
-                    self.controller.press(PawSide::Both, Some(cx), Some(cy), Some(now_ms));
+                RawMouseEvent::MiddleDown(x,y) => {
+                    let (cx,cy)=if self.config.lazy{(x as f32,y as f32)}else{(cx,cy)};
+                    if self.config.lazy{
+                        self.chase.click(&mut self.controller,PawSide::Both,(cx,cy),scale,now_ms);
+                    }else{self.controller.press(PawSide::Both, Some(cx), Some(cy), Some(now_ms));}
                 }
                 RawMouseEvent::Wheel(d) => {
                     // Windows wheel down is negative (`-120`); invert so wheel down rolls forward (+1)
@@ -794,10 +831,59 @@ impl WinApp {
         }
     }
 
+    fn update_dot(&mut self,cx:f32,cy:f32){
+        let pt_src=POINT::default();
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+
+
+        if !self.duty.active() && self.config.cursor_mode == CursorMode::ReplaceDot {
+            if !pointer_is_arrow() {
+                self.set_away_visibility(false);
+                return;
+            }
+            // The dot is a separate click-through surface below the cat.
+            let d=(8.0*self.config.scale*self.config.dot_scale*self.pointer_dpi).round().max(3.) as u32;
+            let required=(d*4/3+6)&!1;
+            if self.away_buffer.width<required {
+                if let Ok(new)=LayeredBuffer::new(required,required){self.away_buffer=new; self.dot_cache=None;}
+            }
+            let key=(d,self.config.dot_style,self.away_buffer.width);
+            let changed=self.dot_cache!=Some(key);
+            if changed {
+                paint_dot(&mut self.away_buffer.pixmap,d,self.config.dot_style);
+                self.away_buffer.blit_pixmap_to_dib();
+                self.dot_cache=Some(key);
+            }
+            let h=self.away_buffer.width as i32/2;
+            let pos=POINT{x:cx.round() as i32-h,y:cy.round() as i32-h};
+            let first=!self.away_visible;
+            if !first && !changed && self.dot_position==(pos.x,pos.y) && self.frame_counter%120!=0 {return;}
+            self.dot_position=(pos.x,pos.y);
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+                if first || changed {
+                    let dim=SIZE{cx:h*2,cy:h*2};
+                    let _=UpdateLayeredWindow(self.away_hwnd,HDC::default(),Some(&pos),Some(&dim),
+                        self.away_buffer.hdc,Some(&pt_src),COLORREF(0),Some(&blend),ULW_ALPHA);
+                }
+                self.set_away_visibility(true);
+                let flags=if first || self.frame_counter%120==0 {SWP_NOACTIVATE|SWP_NOSIZE}
+                    else {SWP_NOACTIVATE|SWP_NOSIZE|SWP_NOZORDER};
+                let _=SetWindowPos(self.away_hwnd,self.hwnd,pos.x,pos.y,0,0,flags);
+            }
+            return;
+        }
+
+    }
     fn on_tick(&mut self, dt: f32) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        if self.frame_counter % 45 == 0 {
+        if self.frame_counter % (if self.duty.active(){8}else{45}) == 0 {
             let fs = self.config.pause_in_fullscreen && is_fullscreen_app_active();
             if fs != self.hidden_by_fullscreen {
                 self.hidden_by_fullscreen = fs;
@@ -813,18 +899,29 @@ impl WinApp {
         let (cx, cy) = query_cursor_pos();
         let now_ms = self.now_ms();
 
-        if self.frame_counter % 20 == 0 {
-            let new_dpi = query_dpi_scale_at(cx as i32, cy as i32);
+        if (cx,cy)!=self.pointer_pos{
+            self.last_move=now_ms;self.pointer_pos=(cx,cy);
+            self.pointer_dpi=query_dpi_scale_at(cx as i32,cy as i32);
+        }
+        if self.frame_counter % 8 == 0 {
+            let (ax,ay)=if self.config.lazy||self.duty.active(){self.controller.root_screen()}else{(cx,cy)};
+            let new_dpi = query_dpi_scale_at(ax as i32, ay as i32);
             if (new_dpi - self.dpi_scale).abs() > 0.01 {
                 self.dpi_scale = new_dpi;
                 self.ensure_buffer_size();
             }
         }
-        if self.frame_counter % 180 == 0 {
+        if self.frame_counter % (if self.duty.off{40}else{180}) == 0 {
+            self.chase.refresh();
+            if self.duty.off && self.duty.phase==Phase::Sleep {self.check_destination();}
             let (vx, vy, vw, vh) = query_virtual_desktop_bounds();
             self.controller.set_bounds_rect(vx, vy, vx + vw, vy + vh);
         }
 
+        if self.duty.active(){
+            self.controller.lazy_input=self.config.lazy;
+            self.system_busy=false;self.advance_duty(dt,now_ms,(cx,cy));
+        }else{
         if self.frame_counter % 8 == 0 {
             let busy = is_system_cursor_busy();
             if busy != self.system_busy {
@@ -852,12 +949,19 @@ impl WinApp {
         }
 
         // Track pointer movement & Windows desktop drag -> stretch pose
-        self.controller.pointer_move(cx, cy, Some(now_ms));
-        if self.left_down && !self.dragging {
-            let moved = (cx - self.drag_origin.0).hypot(cy - self.drag_origin.1);
-            if moved > 10.0 * self.dpi_scale && self.controller.grab(2.0, 0.0, f64::INFINITY) {
-                self.dragging = true;
-            }
+        let scale=self.total_scale();
+        let park=panel::parking(cx,cy,scale);
+        if park.is_some(){self.cancel_drag();}
+        let held=self.left_down && (self.dragging||(cx-self.drag_origin.0).hypot(cy-self.drag_origin.1)>10.*self.dpi_scale);
+        if self.config.lazy && held{
+            let contact=self.chase.contact(&mut self.controller,(cx,cy),scale,now_ms,self.dragging);
+            if self.dragging&&!contact{self.controller.drop_grab();}
+            self.dragging=contact;
+            if !contact{self.chase.tick(&self.config,&mut self.controller,(cx,cy),scale,dt,now_ms,true,park);}
+        }else{
+            self.chase.tick(&self.config,&mut self.controller,(cx,cy),scale,dt,now_ms,false,park);
+            if !self.config.lazy && held && !self.dragging && self.controller.grab(2.0,0.,f64::INFINITY){self.dragging=true;}
+        }
         }
 
         let out = self.controller.update(dt, Some(now_ms));
@@ -868,6 +972,7 @@ impl WinApp {
         for ev in self.controller.take_events() {
             match ev {
                 ControllerEvent::Hit { side, x, y } => {
+                    if self.config.lazy && self.chase.quiet_paw {continue;}
                     self.audio.play_pat(side == PawSide::Both);
                     if self.config.click_ripple {
                         if self.ripples.len() >= 8 {
@@ -930,6 +1035,14 @@ impl WinApp {
         }
         self.ripples.retain(|r| r.age < 0.5);
 
+        self.update_dot(cx,cy);
+        if self.duty.phase==Phase::Sleep && !self.duty.animate && self.duty.elapsed>2.5 && self.render_due>0. {return;}
+        let hz=if self.duty.phase==Phase::Sleep{10.}else if self.config.lazy && self.config.economy && self.ripples.is_empty() && self.controller.flourish==0. {
+            match out.state {ClipId::Sleep=>12.,ClipId::Sit=>20.,ClipId::Idle=>30.,ClipId::Walk=>60.,_=>0.}
+        }else{0.};
+        if hz>0. && now_ms+1.<self.render_due && self.last_draw+1000./hz>now_ms+1. {return;}
+        self.last_draw=now_ms;
+        self.render_due=if hz>0.{let interval=1000./hz;self.render_due.clamp(now_ms-interval*0.5,now_ms)+interval}else{0.};
         // True subpixel positioning: floor window coordinate + fractional pixel offset inside canvas
         let exact_x = out.x - ANCHOR_X * total_scale;
         let exact_y = out.y - ANCHOR_Y * total_scale;
@@ -1022,6 +1135,8 @@ impl WinApp {
             }
         }
 
+        if self.duty.active()||self.config.cursor_mode==CursorMode::ReplaceDot{return;}
+        self.dot_cache=None;
         // Dedicated cursor-anchored away-dot layered HWND (never clipped in HideCursor mode)
         if self.config.cursor_mode == CursorMode::HideCursor {
             let thresh = (if matches!(out.state, ClipId::SpinFall | ClipId::Purr360) {
@@ -1029,7 +1144,8 @@ impl WinApp {
             } else {
                 70.0
             }) * self.dpi_scale;
-            let show_dot = out.away > thresh;
+            let (hx,hy)=if self.config.lazy{(cx,cy)}else{out.hotspot};
+            let show_dot = if self.config.lazy{(out.x-cx).hypot(out.y-cy)>thresh}else{out.away>thresh};
             let tau = if show_dot { 0.1 } else { 0.06 };
             self.away_dot_alpha += ((if show_dot { 1.0 } else { 0.0 }) - self.away_dot_alpha)
                 * (1.0 - (-dt / tau).exp());
@@ -1039,8 +1155,8 @@ impl WinApp {
             } else {
                 self.away_buffer.pixmap.fill(Color::TRANSPARENT);
                 let half = self.away_buffer.width as f32 * 0.5;
-                let ax_exact = out.hotspot.0 - half;
-                let ay_exact = out.hotspot.1 - half;
+                let ax_exact = hx - half;
+                let ay_exact = hy - half;
                 let aw_x = ax_exact.floor() as i32;
                 let aw_y = ay_exact.floor() as i32;
                 let a_sub_x = (ax_exact - aw_x as f32).clamp(0.0, 1.0);
@@ -1090,227 +1206,6 @@ impl WinApp {
         }
     }
 
-    fn show_tray_menu(&mut self) {
-        restore_system_cursors();
-        self.last_mode_applied = CursorMode::Follow;
-
-        let chosen_cmd = unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                self.sync_cursor_replacement();
-                return;
-            };
-            let Ok(coat_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(menu);
-                self.sync_cursor_replacement();
-                return;
-            };
-            append_check(
-                coat_menu,
-                CMD_COAT_BLACK,
-                "黑猫 (Black cat)",
-                self.config.coat == CoatKind::Black,
-            );
-            append_check(
-                coat_menu,
-                CMD_COAT_ORANGE,
-                "橘猫 (Orange striped cat)",
-                self.config.coat == CoatKind::Orange,
-            );
-
-            let Ok(mode_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(coat_menu);
-                let _ = DestroyMenu(menu);
-                self.sync_cursor_replacement();
-                return;
-            };
-            append_check(
-                mode_menu,
-                CMD_MODE_DOT,
-                "极简小黑点协同 (推荐)",
-                self.config.cursor_mode == CursorMode::ReplaceDot,
-            );
-            append_check(
-                mode_menu,
-                CMD_MODE_HIDE,
-                "纯小猫模式 (隐藏主箭头)",
-                self.config.cursor_mode == CursorMode::HideCursor,
-            );
-            append_check(
-                mode_menu,
-                CMD_MODE_FOLLOW,
-                "保留系统原箭头",
-                self.config.cursor_mode == CursorMode::Follow,
-            );
-
-            let Ok(size_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(mode_menu);
-                let _ = DestroyMenu(coat_menu);
-                let _ = DestroyMenu(menu);
-                self.sync_cursor_replacement();
-                return;
-            };
-            let scales = [
-                (CMD_SCALE_075, 0.75f32, "小 (0.75x)"),
-                (CMD_SCALE_100, 1.00f32, "标准 (1.0x)"),
-                (CMD_SCALE_135, 1.35f32, "大 (1.35x)"),
-                (CMD_SCALE_175, 1.75f32, "超大 (1.75x)"),
-            ];
-            for (id, s, label) in scales {
-                append_check(size_menu, id, label, (self.config.scale - s).abs() < 0.08);
-            }
-
-            let Ok(act_menu) = CreatePopupMenu() else {
-                let _ = DestroyMenu(size_menu);
-                let _ = DestroyMenu(mode_menu);
-                let _ = DestroyMenu(coat_menu);
-                let _ = DestroyMenu(menu);
-                self.sync_cursor_replacement();
-                return;
-            };
-            let actions = [
-                (CMD_ACT_WALK, "散步转圈 (Walk)"),
-                (CMD_ACT_RUN, "疾跑转圈 (Run)"),
-                (CMD_ACT_PAW_L, "拍左爪 (Left paw)"),
-                (CMD_ACT_PAW_R, "拍右爪 (Right paw)"),
-                (CMD_ACT_PAW_BOTH, "双爪齐拍 (Both paws)"),
-                (CMD_ACT_STRETCH, "拖拽伸展 (Stretch)"),
-                (CMD_ACT_ROLL, "前滚翻 (Roll)"),
-                (CMD_ACT_MEOW, "喵一声! (Meow)"),
-                (CMD_ACT_PURR, "轻晃转圈蹭蹭 (Purr & turn)"),
-                (CMD_ACT_SPINFALL, "猛晃晕倒 (Spin & fall)"),
-                (CMD_ACT_LOADING, "额头加载圈 (Loading)"),
-                (CMD_ACT_SLEEP, "趴下打盹 (Lie down & sleep)"),
-                (CMD_ACT_WAKE, "伸懒腰醒来 (Wake up)"),
-            ];
-            for (id, label) in actions {
-                let _ = AppendMenuW(
-                    act_menu,
-                    MF_STRING,
-                    id as usize,
-                    PCWSTR(to_wide(label).as_ptr()),
-                );
-            }
-
-            let _ = AppendMenuW(
-                menu,
-                MF_POPUP,
-                coat_menu.0 as usize,
-                PCWSTR(to_wide("小猫毛色 (Coat)").as_ptr()),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_POPUP,
-                mode_menu.0 as usize,
-                PCWSTR(to_wide("鼠标指针配合").as_ptr()),
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_POPUP,
-                size_menu.0 as usize,
-                PCWSTR(to_wide("调整大小").as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            append_check(menu, CMD_TOGGLE_RIPPLE, "点击波纹特效", self.config.click_ripple);
-            append_check(menu, CMD_TOGGLE_SOUND, "喵叫与音效", self.config.sound_enabled);
-            append_check(
-                menu,
-                CMD_TOGGLE_FULLSCREEN,
-                "全屏游戏自动隐藏",
-                self.config.pause_in_fullscreen,
-            );
-            append_check(
-                menu,
-                CMD_TOGGLE_BONES,
-                "显示 3D 骨架 (Show Bones)",
-                self.show_bones,
-            );
-            let _ = AppendMenuW(
-                menu,
-                MF_POPUP,
-                act_menu.0 as usize,
-                PCWSTR(to_wide("全部动作演示 (Actions)").as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            append_check(menu, CMD_TOGGLE_AUTOSTART, "开机自启动", is_autostart_enabled());
-            let pause_label = if self.paused {
-                "恢复小猫 (Ctrl+Alt+P)"
-            } else {
-                "暂停小猫 (Ctrl+Alt+P)"
-            };
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_PAUSE as usize,
-                PCWSTR(to_wide(pause_label).as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_QUIT as usize,
-                PCWSTR(to_wide("退出 Cat Cursor").as_ptr()),
-            );
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(self.hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(menu);
-
-            if cmd.as_bool() {
-                Some(cmd.0 as u32)
-            } else {
-                None
-            }
-        };
-
-        // Drain any WM_INPUT messages still sitting in self.hwnd's thread queue from the click
-        // that selected or dismissed TrackPopupMenu; otherwise PeekMessageW would dispatch them
-        // right after show_tray_menu() and call controller.press(), cancelling triggered demos.
-        drain_pending_raw_input(self.hwnd);
-
-        if let Ok(mut q) = MOUSE_QUEUE.lock() {
-            q.clear();
-        }
-        self.left_down = false;
-        if self.dragging {
-            self.dragging = false;
-            self.controller.drop_grab();
-        }
-
-        // Silently resync cursor/target/root/anchor/clock after modal TrackPopupMenu so cursor
-        // travel from the tray icon to the chosen menu item never cancels triggered demos on Frame 1.
-        let (cx, cy) = query_cursor_pos();
-        let new_dpi = query_dpi_scale_at(cx as i32, cy as i32);
-        if (new_dpi - self.dpi_scale).abs() > 0.01 {
-            self.dpi_scale = new_dpi;
-            self.ensure_buffer_size();
-        }
-        if let Some(next_clip) = chosen_cmd.and_then(menu_cmd_to_demo_clip) {
-            self.controller.clear_modal_frozen_action(next_clip);
-        }
-        let now_ms = self.now_ms();
-        self.controller.sync_cursor_silent(cx, cy, now_ms);
-
-        if let Some(cmd) = chosen_cmd {
-            self.handle_menu_command(cmd);
-        }
-        if !SHOULD_QUIT.load(Ordering::SeqCst) {
-            self.sync_cursor_replacement();
-        }
-    }
-
     fn handle_menu_command(&mut self, cmd: u32) {
         match cmd {
             CMD_COAT_BLACK => {
@@ -1343,7 +1238,7 @@ impl WinApp {
             }
             CMD_TOGGLE_SOUND => {
                 self.config.sound_enabled = !self.config.sound_enabled;
-                self.audio.set_enabled(self.config.sound_enabled);
+                self.audio.set_enabled(self.config.sound_enabled&&!self.duty.off);
                 self.config.save();
             }
             CMD_TOGGLE_FULLSCREEN => {
@@ -1356,21 +1251,9 @@ impl WinApp {
             CMD_TOGGLE_AUTOSTART => {
                 set_autostart(!is_autostart_enabled());
             }
-            CMD_ACT_WALK => { self.paused = false; self.controller.trigger(ClipId::Walk); }
-            CMD_ACT_RUN => { self.paused = false; self.controller.trigger(ClipId::Run); }
-            CMD_ACT_PAW_L => { self.paused = false; self.controller.trigger(ClipId::PawLeft); }
-            CMD_ACT_PAW_R => { self.paused = false; self.controller.trigger(ClipId::PawRight); }
-            CMD_ACT_PAW_BOTH => { self.paused = false; self.controller.trigger(ClipId::PawBoth); }
-            CMD_ACT_STRETCH => { self.paused = false; self.controller.trigger(ClipId::Stretch); }
-            CMD_ACT_ROLL => { self.paused = false; self.controller.trigger(ClipId::Roll); }
-            CMD_ACT_MEOW => { self.paused = false; self.controller.trigger(ClipId::Meow); }
-            CMD_ACT_PURR => { self.paused = false; self.controller.trigger(ClipId::Purr360); }
-            CMD_ACT_SPINFALL => { self.paused = false; self.controller.trigger(ClipId::SpinFall); }
-            CMD_ACT_LOADING => { self.paused = false; self.controller.trigger(ClipId::Loading); }
-            CMD_ACT_SLEEP => { self.paused = false; self.controller.trigger(ClipId::LieDown); }
-            CMD_ACT_WAKE => { self.paused = false; self.controller.trigger(ClipId::Wake); }
+            CMD_ACT_WALK..=CMD_ACT_WAKE=>self.demo(cmd),
             CMD_TOGGLE_PAUSE => {
-                self.paused = !self.paused;
+                self.paused = !self.paused;panel::redraw();
                 self.set_visibility(!self.paused && !self.hidden_by_fullscreen);
             }
             CMD_QUIT => {
@@ -1396,9 +1279,6 @@ impl Drop for WinApp {
                 let _ = DestroyWindow(self.away_hwnd);
             }
             let _ = DestroyIcon(self.tray_icon);
-            if let Some(dot) = self.dot_cursor_template {
-                let _ = DestroyIcon(dot);
-            }
             if let Some(hid) = self.hidden_cursor_template {
                 let _ = DestroyIcon(hid);
             }
@@ -1505,7 +1385,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         };
         let _ = RegisterRawInputDevices(&[rid], size_of::<RAWINPUTDEVICE>() as u32);
 
-        let _ = RegisterHotKey(hwnd, HOTKEY_PAUSE, MOD_CONTROL | MOD_ALT, b'P' as u32);
+
         let _mouse_hook = MouseHookGuard::install(hinstance);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
@@ -1523,6 +1403,10 @@ pub fn run(config: AppConfig) -> Result<(), String> {
                     SHOULD_QUIT.store(true, Ordering::SeqCst);
                     break 'main_loop;
                 }
+                if panel::message(&msg,&mut app) {
+                    if matches!(msg.message,0x201|0x202|0x20a|0x203){app.cancel_drag();if let Ok(mut q)=MOUSE_QUEUE.lock(){q.clear();}}
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1536,31 +1420,26 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             }
             app.poll_tray_retry();
 
-            if PENDING_TOGGLE_PAUSE.swap(false, Ordering::SeqCst) {
-                app.paused = !app.paused;
-                app.set_visibility(!app.paused && !app.hidden_by_fullscreen);
-            }
-
-            if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst) {
-                app.show_tray_menu();
-                last_tick = Instant::now();
-                next_frame = last_tick;
-                if SHOULD_QUIT.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
+            if PENDING_TOGGLE_PAUSE.swap(false,Ordering::SeqCst){app.handle_menu_command(CMD_TOGGLE_PAUSE);}
+            if REST_KEY.swap(false,Ordering::SeqCst){app.toggle_duty();}
+            if OPEN_SETTINGS.swap(false,Ordering::Relaxed){panel::open(&app);}
+            if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst){panel::control(&app);}
 
             app.process_queued_mouse_events();
 
             let now = Instant::now();
+            if !app.duty.active() && app.config.lazy && app.config.economy && !app.paused && !app.hidden_by_fullscreen && next_frame.saturating_duration_since(now)>active_frame_dur && query_cursor_pos()!=app.pointer_pos{
+                next_frame=now;
+            }
             if now >= next_frame {
                 let dt = (now - last_tick).as_secs_f32().clamp(0.001, 0.05);
                 last_tick = now;
                 app.on_tick(dt);
 
-                let frame_dur = if app.paused
+                let frame_dur = if app.duty.phase==Phase::Sleep {Duration::from_millis(50)} else if app.paused
                     || app.hidden_by_fullscreen
-                    || app.controller.state() == ClipId::Sleep
+                    || (!app.config.lazy && app.controller.state() == ClipId::Sleep)
+                    || (app.config.lazy && app.config.economy && app.now_ms()-app.last_move>180. && matches!(app.controller.state(),ClipId::Idle|ClipId::Sit|ClipId::Sleep))
                 {
                     sleep_frame_dur
                 } else {
@@ -1572,7 +1451,9 @@ pub fn run(config: AppConfig) -> Result<(), String> {
                 }
             } else {
                 let rem = next_frame - now;
-                if rem > Duration::from_millis(2) {
+                if app.duty.active() || (app.config.lazy && app.config.economy){
+                    let _=MsgWaitForMultipleObjectsEx(None,(rem.as_secs_f64()*1000.).ceil() as u32,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+                }else if rem > Duration::from_millis(2) {
                     let wait_ms = (rem.as_millis() as u32).saturating_sub(1).max(1);
                     let _ = MsgWaitForMultipleObjectsEx(
                         None,
@@ -1588,7 +1469,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
         // Clean shutdown order: unhook mouse hook, unregister hotkey & remove tray icon WHILE hwnd is still valid
         drop(_mouse_hook);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);
+        let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);let _=UnregisterHotKey(hwnd,2);
         drop(app);
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
@@ -1656,17 +1537,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
                 if let Ok(mut q) = MOUSE_QUEUE.lock() {
                     if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 && q.events.len() < 64 {
-                        q.events.push(RawMouseEvent::LeftDown);
+                        let (x,y)=query_cursor_pos();q.events.push(RawMouseEvent::LeftDown(x as i32,y as i32));
                     }
                     if (flags & RI_MOUSE_LEFT_BUTTON_UP) != 0 {
                         // Never drop LeftUp even under heavy wheel spam
                         q.events.push(RawMouseEvent::LeftUp);
                     }
                     if (flags & RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 && q.events.len() < 64 {
-                        q.events.push(RawMouseEvent::RightDown);
+                        let (x,y)=query_cursor_pos();q.events.push(RawMouseEvent::RightDown(x as i32,y as i32));
                     }
                     if (flags & RI_MOUSE_MIDDLE_BUTTON_DOWN) != 0 && q.events.len() < 64 {
-                        q.events.push(RawMouseEvent::MiddleDown);
+                        let (x,y)=query_cursor_pos();q.events.push(RawMouseEvent::MiddleDown(x as i32,y as i32));
                     }
                     if (flags & RI_MOUSE_WHEEL) != 0 {
                         let d = mouse.Anonymous.Anonymous.usButtonData as i16 as i32;
@@ -1688,13 +1569,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_TRAYICON => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+            if event==WM_LBUTTONUP {OPEN_SETTINGS.store(true,Ordering::Relaxed);} else if event==WM_RBUTTONUP {
                 PENDING_TRAY_MENU.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_PAUSE {
+            if wparam.0==2{REST_KEY.store(true,Ordering::SeqCst);}else if wparam.0 as i32 == HOTKEY_PAUSE {
                 PENDING_TOGGLE_PAUSE.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
@@ -1752,14 +1633,6 @@ fn drain_pending_raw_input(hwnd: HWND) {
                 discard.lParam,
             );
         }
-    }
-}
-
-fn append_check(menu: HMENU, id: u32, label: &str, checked: bool) {
-    let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-    let w = to_wide(label);
-    unsafe {
-        let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
     }
 }
 
@@ -1823,7 +1696,7 @@ fn query_dpi_scale_at(x: i32, y: i32) -> f32 {
 }
 
 fn away_buffer_dim(dpi_scale: f32) -> u32 {
-    let raw = (20.0 * dpi_scale).ceil().max(20.0) as u32;
+    let raw = (58.0 * dpi_scale).ceil().max(58.0) as u32;
     (raw + 1) & !1 // even dimension for clean center alignment
 }
 
@@ -1875,28 +1748,49 @@ fn is_fullscreen_app_active() -> bool {
     false
 }
 
-fn create_dot_cursor() -> Result<HICON, String> {
-    let mut pm = Pixmap::new(16, 16).ok_or("pixmap failed")?;
-    let cx = 8.0f32;
-    let cy = 8.0f32;
-    for y in 0..16u32 {
-        for x in 0..16u32 {
-            let dx = x as f32 + 0.5 - cx;
-            let dy = y as f32 + 0.5 - cy;
-            let d = (dx * dx + dy * dy).sqrt();
-            let col = if d <= 2.3 {
-                Color::from_rgba8(18, 20, 26, 250)
-            } else if d <= 3.7 {
-                Color::from_rgba8(246, 246, 243, 240)
-            } else {
-                continue;
-            };
-            pm.pixels_mut()[(y * 16 + x) as usize] = col.premultiply().to_color_u8();
-        }
+#[path="panel.rs"]
+mod panel;
+
+fn pointer_is_arrow() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW,IDC_HAND,CURSOR_SHOWING};
+    unsafe {
+        let mut ci = CURSORINFO { cbSize:size_of::<CURSORINFO>() as u32, ..zeroed() };
+        GetCursorInfo(&mut ci).is_ok() && ci.flags == CURSOR_SHOWING &&
+        (ci.hCursor == LoadCursorW(None,IDC_ARROW).unwrap_or_default() ||
+         ci.hCursor == LoadCursorW(None,IDC_HAND).unwrap_or_default())
     }
-    create_hicon_from_pixmap(&pm, false, 8, 8)
 }
 
+fn paint_dot(pm:&mut Pixmap, diameter:u32, style:u8) {
+    use tiny_skia::{PathBuilder,Paint,FillRule};
+    pm.fill(Color::TRANSPARENT);
+    let c = (pm.width()/2) as f32 + 0.5;
+    let black = [14,15,19]; let white = [255,255,255];
+    let mut disk = |r:f32, [red,green,blue]:[u8;3]| {
+        let mut p=Paint::default();
+        p.anti_alias=true;
+        p.set_color_rgba8(red,green,blue,255);
+        let circle=PathBuilder::from_circle(c,c,r).unwrap();
+        pm.fill_path(&circle,&p,FillRule::Winding,Transform::identity(),None);
+    };
+    let r=diameter as f32/2.;
+    if style<2 { disk(r+(r*0.32).max(1.),if style==0 {white}else{black}); }
+    disk(r,if style==0 || style==2 {black}else{white});
+}
+
+#[test]
+fn dot_styles(){
+    for d in [3,7,15,41] {
+        for style in 0..4 {
+            let mut pm=Pixmap::new(65,65).unwrap();
+            paint_dot(&mut pm,d,style);
+            let px=|x:usize,y:usize|pm.pixels()[y*65+x];
+            assert_eq!(px(0,0).alpha(),0);
+            assert_eq!(px(32,32).red()>200,style==1||style==3);
+            assert!(px(32+d as usize/2,32).alpha()>100);
+        }
+    }
+}
 fn create_hidden_cursor() -> Result<HICON, String> {
     let pm = Pixmap::new(16, 16).ok_or("pixmap failed")?;
     create_hicon_from_pixmap(&pm, false, 8, 8)
@@ -2075,10 +1969,6 @@ mod win_tests {
 
         // 4. Live HICON / cursor creation (including odd-byte-width 24x24 WORD-aligned mask test)
         unsafe {
-            let dot = create_dot_cursor().expect("create_dot_cursor failed");
-            assert!(!dot.is_invalid());
-            let _ = DestroyIcon(dot);
-
             let hid = create_hidden_cursor().expect("create_hidden_cursor failed");
             assert!(!hid.is_invalid());
             let _ = DestroyIcon(hid);
@@ -2148,6 +2038,7 @@ mod win_tests {
             .expect("test window creation failed");
 
             let keep_msg = WM_APP + 42;
+            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
             let _ = PostMessageW(test_hwnd, WM_INPUT, WPARAM(0), LPARAM(0));
             let _ = PostMessageW(test_hwnd, keep_msg, WPARAM(0), LPARAM(0));
             drain_pending_raw_input(test_hwnd);

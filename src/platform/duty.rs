@@ -1,0 +1,334 @@
+use super::*;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::{
+    Foundation::BOOL,
+    Graphics::Gdi::{EnumDisplayMonitors, HMONITOR},
+    UI::{
+        Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, MOD_NOREPEAT},
+        WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE},
+    },
+};
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Phase {
+    Work,
+    Out,
+    Sleep,
+    Wake,
+    Stretch,
+    Back,
+    Demo,
+}
+pub(super) const DEFAULT: [u32; 2] = [0x350, 0x353];
+pub(super) struct Duty {
+    pub off: bool,
+    pub phase: Phase,
+    pub remember: bool,
+    pub animate: bool,
+    pub exclude: bool,
+    pub screen: u8,
+    pub slot: u8,
+    pub gap: i32,
+    pub keys: [u32; 2],
+    pub bound: [bool; 2],
+    pub capture_ok: bool,
+    pub note: String,
+    pub anchor: (f32, f32),
+    pub destination: (f32, f32),
+    pub elapsed: f32,
+    pub demo_time: f32,
+}
+impl Duty {
+    pub fn load() -> Self {
+        let mut d = Self {
+            off: false,
+            phase: Phase::Work,
+            remember: false,
+            animate: true,
+            exclude: true,
+            screen: 0,
+            slot: 8,
+            gap: 16,
+            keys: DEFAULT,
+            bound: [false; 2],
+            capture_ok: true,
+            note: String::new(),
+            anchor: query_cursor_pos(),
+            destination: (0., 0.),
+            elapsed: 0.,
+            demo_time: 0.,
+        };
+        if let Some(body) = AppConfig::config_path()
+            .and_then(|p| std::fs::read_to_string(p.with_file_name("duty.ini")).ok())
+        {
+            for line in body.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let Ok(n) = v.parse::<u32>() else {
+                        continue;
+                    };
+                    match k {
+                        "remember" => d.remember = n != 0,
+                        "off" => d.off = n != 0,
+                        "animate" => d.animate = n != 0,
+                        "exclude" => d.exclude = n != 0,
+                        "screen" => d.screen = n.min(2) as u8,
+                        "slot" => d.slot = n.min(8) as u8,
+                        "gap" => d.gap = n.min(100) as i32,
+                        "hide_key" => d.keys[0] = n & 4095,
+                        "rest_key" => d.keys[1] = n & 4095,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        d.off &= d.remember;
+        d
+    }
+    pub fn save(&self) {
+        if let Some(p) = AppConfig::config_path() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _=std::fs::write(p.with_file_name("duty.ini"),format!("remember={}\noff={}\nanimate={}\nexclude={}\nscreen={}\nslot={}\ngap={}\nhide_key={}\nrest_key={}\n",self.remember as u8,(self.off&&self.remember)as u8,self.animate as u8,self.exclude as u8,self.screen,self.slot,self.gap,self.keys[0],self.keys[1]));
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self.phase {
+            Phase::Work => "营业中",
+            Phase::Out => "正在去休息",
+            Phase::Sleep => "休息中",
+            Phase::Wake | Phase::Stretch => "正在起床",
+            Phase::Back => "正在返回",
+            Phase::Demo => "动作演示",
+        }
+    }
+    pub fn phase(&mut self, p: Phase) {
+        self.phase = p;
+        self.elapsed = 0.;
+        panel::redraw();
+    }
+    pub fn active(&self) -> bool {
+        self.phase != Phase::Work
+    }
+}
+
+unsafe extern "system" fn workareas(h: HMONITOR, _: HDC, _: *mut RECT, p: LPARAM) -> BOOL {
+    let mut m = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(h, &mut m).as_bool() {
+        (*(p.0 as *mut Vec<MONITORINFO>)).push(m);
+    }
+    BOOL(1)
+}
+fn point(d: &Duty, scale: f32) -> (f32, f32) {
+    let mut v: Vec<MONITORINFO> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(workareas),
+            LPARAM(&mut v as *mut _ as isize),
+        );
+    }
+    let Some(m) = v
+        .iter()
+        .find(|m| match d.screen {
+            1 => m.dwFlags & 1 != 0,
+            2 => m.dwFlags & 1 == 0,
+            _ => {
+                let r = m.rcMonitor;
+                d.anchor.0 >= r.left as f32
+                    && d.anchor.0 < r.right as f32
+                    && d.anchor.1 >= r.top as f32
+                    && d.anchor.1 < r.bottom as f32
+            }
+        })
+        .or_else(|| v.iter().find(|m| m.dwFlags & 1 != 0))
+        .or(v.first())
+    else {
+        return d.anchor;
+    };
+    let r = m.rcWork;
+    let z = query_dpi_scale_at(r.left, r.top);
+    let s = (scale * z * BASE_RENDER_SCALE).clamp(0.55, 4.5);
+    let axis = |lo: i32, hi: i32, i: u8, margin: f32| {
+        let mid = (lo + hi) as f32 / 2.;
+        let a = (margin * s + d.gap as f32).min((hi - lo) as f32 / 2.);
+        match i {
+            0 => lo as f32 + a,
+            1 => mid,
+            _ => hi as f32 - a,
+        }
+    };
+    (
+        axis(r.left, r.right, d.slot % 3, 72.),
+        axis(r.top, r.bottom, d.slot / 3, 48.),
+    )
+}
+
+impl WinApp {
+    pub(super) fn set_capture(&mut self) {
+        let mode = if self.duty.exclude {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        self.duty.capture_ok = unsafe {
+            SetWindowDisplayAffinity(self.hwnd, mode).is_ok()
+                & SetWindowDisplayAffinity(self.away_hwnd, mode).is_ok()
+        };
+    }
+    pub(super) fn bind(&mut self, i: usize, v: u32) -> bool {
+        let id = i as i32 + 1;
+        let old = self.duty.keys[i];
+        let was = self.duty.bound[i];
+        if was && old == v {
+            return true;
+        }
+        unsafe {
+            if was {
+                let _ = UnregisterHotKey(self.hwnd, id);
+            }
+            let register = |n: u32| {
+                RegisterHotKey(
+                    self.hwnd,
+                    id,
+                    HOT_KEY_MODIFIERS(n >> 8) | MOD_NOREPEAT,
+                    n & 255,
+                )
+                .is_ok()
+            };
+            if v != 0 && (self.duty.keys[1 - i] == v || !register(v)) {
+                self.duty.bound[i] = was && register(old);
+                self.duty.note = "快捷键冲突，请换一个组合".into();
+                return false;
+            }
+            self.duty.bound[i] = v != 0;
+            self.duty.keys[i] = v;
+            true
+        }
+    }
+    pub(super) fn check_destination(&mut self) {
+        if self.duty.destination != point(&self.duty, self.config.scale) {
+            self.begin_trip(true);
+        }
+    }
+    pub(super) fn relocate(&mut self) {
+        self.duty.destination = point(&self.duty, self.config.scale);
+        if self.duty.off {
+            self.begin_trip(true);
+        }
+    }
+    pub(super) fn begin_trip(&mut self, off: bool) {
+        self.cancel_drag();
+        self.controller.reset_for_trip();
+        self.controller.alert();
+        self.controller
+            .clear_modal_frozen_action(if off { ClipId::Idle } else { ClipId::Wake });
+        self.chase.reset(self.controller.aim());
+        self.ripples.clear();
+        self.render_due = 0.;
+        self.duty.off = off;
+        if off {
+            self.duty.destination = point(&self.duty, self.config.scale);
+            self.duty.phase(Phase::Out);
+        } else {
+            self.controller.trigger(ClipId::Wake);
+            self.duty.phase(Phase::Wake);
+        }
+        self.duty.save();
+        self.set_away_visibility(false);
+        self.sync_cursor_replacement();
+        self.audio.set_enabled(false);
+    }
+    pub(super) fn toggle_duty(&mut self) {
+        if !self.duty.off {
+            self.duty.anchor = query_cursor_pos();
+        }
+        self.begin_trip(!self.duty.off);
+    }
+    pub(super) fn demo(&mut self, cmd: u32) {
+        let Some(clip) = menu_cmd_to_demo_clip(cmd) else {
+            return;
+        };
+        self.cancel_drag();
+        self.ripples.clear();
+        self.controller.reset_for_trip();
+        self.controller.clear_modal_frozen_action(clip);
+        let (x, y) = self.controller.aim();
+        self.controller.sync_cursor_silent(x, y, self.now_ms());
+        self.controller.trigger(clip);
+        self.duty.demo_time = match clip {
+            ClipId::Run | ClipId::Walk => 3.1,
+            ClipId::Loading => 4.2,
+            ClipId::Stretch => 2.6,
+            ClipId::LieDown => 3.4,
+            _ => clip.duration().max(1.35) + 0.45,
+        };
+        self.duty.phase(Phase::Demo);
+        self.set_away_visibility(false);
+        self.sync_cursor_replacement();
+        self.paused = false;
+        self.set_visibility(!self.hidden_by_fullscreen);
+        self.audio
+            .set_enabled(self.config.sound_enabled && !self.duty.off);
+        self.render_due = 0.;
+    }
+    pub(super) fn advance_duty(&mut self, dt: f32, now: f64, p: (f32, f32)) {
+        let scale = self.total_scale();
+        self.duty.elapsed += dt;
+        let t = self.duty.elapsed;
+        match self.duty.phase {
+            Phase::Out => {
+                if self
+                    .chase
+                    .trip(&mut self.controller, self.duty.destination, scale, dt, now)
+                {
+                    self.controller.nap();
+                    self.duty.phase(Phase::Sleep);
+                }
+            }
+            Phase::Sleep => {
+                if self.duty.animate {
+                    self.controller.flourish = if t % 9. < 1.5 { (t % 9.) / 1.5 } else { 0. };
+                }
+            }
+            Phase::Demo if t >= self.duty.demo_time => {
+                if self.duty.off {
+                    self.begin_trip(true);
+                } else {
+                    self.controller.reset_for_trip();
+                    self.controller.clear_modal_frozen_action(ClipId::Idle);
+                    self.chase.reset(self.controller.aim());
+                    self.duty.phase(Phase::Back);
+                }
+            }
+            Phase::Wake if t > 0.76 => {
+                self.controller.trigger(ClipId::Stretch);
+                self.duty.phase(Phase::Stretch);
+            }
+            Phase::Stretch if t > 1.1 => {
+                self.controller.drop_grab();
+                self.duty.phase(Phase::Back);
+            }
+            Phase::Back => {
+                let target = panel::parking(p.0, p.1, scale).unwrap_or(p);
+                if self
+                    .chase
+                    .trip(&mut self.controller, target, scale, dt, now)
+                    || (t > 5. && self.config.lazy)
+                {
+                    self.chase.reset(self.controller.aim());
+                    self.controller.reset_gestures();
+                    self.controller.rest_schedule = None;
+                    self.duty.phase(Phase::Work);
+                    self.sync_cursor_replacement();
+                    self.audio.set_enabled(self.config.sound_enabled);
+                }
+            }
+            _ => {}
+        }
+    }
+}
