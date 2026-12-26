@@ -1,8 +1,8 @@
 [package]
-name = "cat-cursor"
-version = "0.4.0"
+name = "PawStep"
+version = "0.5.0-dev"
 edition = "2021"
-description = "Lightweight native Rust 1:1 3D-SDF cat cursor companion for Windows"
+description = "PawStep native Windows desktop companion"
 license = "MIT"
 
 [dependencies]

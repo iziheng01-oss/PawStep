@@ -46,6 +46,7 @@ pub struct AppConfig {
     pub cursor_mode: CursorMode,
     pub click_ripple: bool,
     pub sound_enabled: bool,
+    pub volume: u8,
     pub pause_in_fullscreen: bool,
 }
 
@@ -65,6 +66,7 @@ impl Default for AppConfig {
             cursor_mode: CursorMode::ReplaceDot,
             click_ripple: true,
             sound_enabled: true,
+            volume: 100,
             pause_in_fullscreen: true,
         }
     }
@@ -76,13 +78,13 @@ impl AppConfig {
         {
             std::env::var_os("APPDATA")
                 .map(PathBuf::from)
-                .map(|p| p.join("cat-cursor").join("config.ini"))
+                .map(|p| p.join("PawStep").join("config.ini"))
         }
         #[cfg(not(windows))]
         {
             std::env::var_os("HOME")
                 .map(PathBuf::from)
-                .map(|p| p.join(".config").join("cat-cursor").join("config.ini"))
+                .map(|p| p.join(".config").join("PawStep").join("config.ini"))
         }
     }
 
@@ -91,6 +93,11 @@ impl AppConfig {
         let Some(path) = Self::config_path() else {
             return cfg;
         };
+        if let Some(dir) = path.parent() {
+            if let Some(base) = dir.parent() {
+                migrate_config(&base.join("cat-cursor"), dir);
+            }
+        }
         let Ok(content) = fs::read_to_string(path) else {
             return cfg;
         };
@@ -126,6 +133,7 @@ impl AppConfig {
                     "coat" => cfg.coat = CoatKind::from_id(v),
                     "cursor_mode" => cfg.cursor_mode = CursorMode::from_id(v),
                     "click_ripple" => cfg.click_ripple = parse_bool(v, true),
+                    "volume" => cfg.volume = v.parse::<u32>().unwrap_or(100).min(100) as u8,
                     "sound_enabled" => cfg.sound_enabled = parse_bool(v, true),
                     "pause_in_fullscreen" => cfg.pause_in_fullscreen = parse_bool(v, true),
                     _ => {}
@@ -143,12 +151,13 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "# Cat Cursor v0.4 configuration\nscale={:.2}\ndot_scale={:.5}\ndot_style={}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
+            "# PawStep v0.5 configuration\nscale={:.2}\ndot_scale={:.5}\ndot_style={}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\nvolume={}\npause_in_fullscreen={}\n",
             self.scale, self.dot_scale, self.dot_style,
             self.coat.id(),
             self.cursor_mode.id(),
             self.click_ripple,
             self.sound_enabled,
+            self.volume,
             self.pause_in_fullscreen,
         );
         let behavior = format!(
@@ -165,4 +174,47 @@ fn parse_bool(v: &str, default: bool) -> bool {
         "0" | "false" | "no" | "off" => false,
         _ => default,
     }
+}
+
+fn migrate_config(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.is_dir() {
+        return;
+    }
+    let tmp = new.with_file_name(format!("PawStep.migrate-{}", std::process::id()));
+    if fs::create_dir(&tmp).is_err() {
+        return;
+    }
+    for file in ["config.ini", "duty.ini", "panel.ini"] {
+        let source = old.join(file);
+        if source.is_file() && fs::copy(source, tmp.join(file)).is_err() {
+            return;
+        }
+    }
+    let _ = fs::rename(tmp, new);
+}
+
+#[test]
+fn migration_preserves_original_and_existing_profiles() {
+    let base = std::env::temp_dir().join(format!("pawstep-test-{}", std::process::id()));
+    let src = base.join("old");
+    let dst = base.join("PawStep");
+    fs::create_dir(&base).unwrap();
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("config.ini"), "scale=0.7").unwrap();
+    migrate_config(&src, &dst);
+    assert_eq!(
+        fs::read_to_string(dst.join("config.ini")).unwrap(),
+        "scale=0.7"
+    );
+    fs::write(dst.join("config.ini"), "scale=1").unwrap();
+    migrate_config(&src, &dst);
+    assert_eq!(
+        fs::read_to_string(dst.join("config.ini")).unwrap(),
+        "scale=1"
+    );
+    assert_eq!(
+        fs::read_to_string(src.join("config.ini")).unwrap(),
+        "scale=0.7"
+    );
+    fs::remove_dir_all(base).unwrap();
 }

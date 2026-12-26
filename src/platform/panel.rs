@@ -225,7 +225,7 @@ pub(super) fn open(app: &WinApp) {
         if let Ok(h) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class,
-            windows::core::w!("Cat Cursor 设置"),
+            windows::core::w!("PawStep 设置"),
             WS_POPUP,
             r.left,
             r.top,
@@ -302,13 +302,13 @@ unsafe fn paint(h: HWND, a: &WinApp) {
             labels.push((x, y, s.to_owned(), c, size, weight))
         };
         let page = pages::PAGE.get();
-        for (i, name) in ["控制", "外观", "跟随", "休息"].iter().enumerate() {
-            let x = 48 + 64 * i as i32;
+        for (i, name) in ["控制", "外观", "行为", "休息", "设置"].iter().enumerate() {
+            let x = 46 + 52 * i as i32;
             if i == page {
-                rect(x, 10, 60, 34, 16, 48);
+                rect(x, 10, 50, 34, 16, 48);
             }
             text(
-                x + 14,
+                x + 10,
                 27,
                 name,
                 if i == page { fg } else { muted },
@@ -316,7 +316,7 @@ unsafe fn paint(h: HWND, a: &WinApp) {
                 600,
             );
         }
-        if page == 0 || page == 3 {
+        if page == 0 || page >= 3 {
             pages::draw(&mut buf.pixmap, a, sx, sy, &mut text);
         } else {
             rect(12, 54, 336, 256, 18, card);
@@ -697,6 +697,15 @@ fn adjust(c: &mut AppConfig, i: usize, x: i32, delta: Option<i32>) {
         lo + ((x - 32).clamp(0, 296) * (hi - lo) + 148) / 296
     };
 }
+fn toggle_follow(a: &mut WinApp) {
+    a.cancel_drag();
+    a.config.lazy = !a.config.lazy;
+    a.controller.reset_gestures();
+    if !a.duty.active() { a.chase.reset(a.controller.aim()); }
+    a.config.save();
+    redraw();
+}
+
 pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
     unsafe {
         if SAVE.replace(false) {
@@ -705,6 +714,16 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
         let h = PANEL.get();
         if !h.is_invalid() && m.message == WM_HOTKEY && m.hwnd == a.hwnd && pages::registered(m,a) {
             return true;
+        }
+        if m.message == WM_HOTKEY && m.hwnd == a.hwnd {
+            match m.wParam.0 {
+                3 => { toggle_follow(a); return true; }
+                4 => {
+                    if h.is_invalid() { open(a); } else { let _ = DestroyWindow(h); }
+                    return true;
+                }
+                _ => {}
+            }
         }
         if h.is_invalid() || m.hwnd != h {
             return false;
@@ -789,10 +808,10 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
             return true;
         }
         if matches!(m.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
-            && (48..=303).contains(&x)
+            && (46..=305).contains(&x)
             && (7..=46).contains(&y)
         {
-            pages::select(((x - 48) / 64) as usize);
+            pages::select(((x - 46) / 52) as usize);
             WHEEL.set((0, 0));
             let _ = InvalidateRect(h, None, false);
             return true;
@@ -807,7 +826,7 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
             let _ = SetCapture(h);
             return true;
         }
-        if matches!(pages::PAGE.get(), 0 | 3) {
+        if matches!(pages::PAGE.get(), 0 | 3 | 4) {
             return pages::input(h, m, a, x, y);
         }
         if pages::PAGE.get() == 2 && m.message != WM_KEYDOWN {
@@ -844,9 +863,7 @@ pub(super) fn message(m: &MSG, a: &mut WinApp) -> bool {
                         c.economy = true;
                     }
                     60..=103 if x > 85 => {
-                        a.config.lazy = x >= 200;
-                        a.controller.reset_gestures();
-                        a.chase.reset(a.controller.aim());
+                        if a.config.lazy != (x >= 200) { toggle_follow(a); }
                     }
                     105..=295 if a.config.lazy => {
                         DRAG.set(101 + i as i32);

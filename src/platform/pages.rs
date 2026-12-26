@@ -254,7 +254,7 @@ pub(super) fn draw(
             text(xx + 20, y + 26, name, 241, 15, 500);
         }
         text(24, 531, "退出程序", 204, 14, 400);
-    } else {
+    } else if PAGE.get() == 3 {
         boxy!(12, 54, 336, 172, 29);
         text(25, 80, "显示器", 191, 14, 400);
         for (i, l) in ["当前", "主屏", "副屏"].iter().enumerate() {
@@ -332,17 +332,74 @@ pub(super) fn draw(
                 if on { 12 } else { 240 },
             );
         }
-        boxy!(12, 364, 336, 140, 29);
-        for i in 0..2 {
-            let y = 392 + i as i32 * 44;
+        boxy!(12, 373, 336, 50, 243);
+        text(
+            147,
+            398,
+            if d.off {
+                "恢复营业"
+            } else {
+                "暂停营业"
+            },
+            16,
+            16,
+            600,
+        );
+        if !d.capture_ok {
+            text(25, 455, "系统未能设置截图排除", 193, 14, 400);
+        }
+    } else {
+        boxy!(12, 54, 336, 151, 29);
+        text(26, 82, "互动音效", 240, 16, 500);
+        let on = a.config.sound_enabled;
+        boxy!(273, 67, 55, 29, if on { 240 } else { 55 });
+        text(
+            293,
+            82,
+            if on { "开" } else { "关" },
+            if on { 12 } else { 218 },
+            14,
+            500,
+        );
+        text(26, 124, "音量", 210, 14, 500);
+        text(271, 124, &format!("{}%", a.config.volume), 248, 14, 600);
+        let width = 3 * a.config.volume as i32;
+        boxy!(30, 151, 300, 4, 72);
+        if width > 0 {
+            boxy!(30, 151, width, 4, 246);
+        }
+        shape(
+            pm,
+            (30 + width) as f32 * sx - 8. * z,
+            153. * sy - 8. * z,
+            16. * z,
+            16. * z,
+            8. * z,
+            250,
+        );
+        let available = on && !d.off && a.config.volume > 0;
+        text(
+            26,
+            183,
+            if d.off {
+                "休息期间静音"
+            } else if available {
+                "试听猫叫"
+            } else {
+                "当前静音"
+            },
+            if available { 240 } else { 155 },
+            13,
+            500,
+        );
+        boxy!(12, 216, 336, 239, 29);
+        text(25, 239, "全局快捷键", 240, 15, 600);
+        for i in 0..duty::DEFAULT.len() {
+            let y = 278 + i as i32 * 44;
             text(
                 25,
                 y,
-                if i == 0 {
-                    "隐藏 / 显示"
-                } else {
-                    "暂停 / 营业"
-                },
+                ["隐藏 / 显示", "暂停 / 营业", "灵敏 / 慵懒", "设置面板"][i],
                 204,
                 14,
                 400,
@@ -373,7 +430,7 @@ pub(super) fn draw(
         }
         text(
             25,
-            478,
+            431,
             if !d.capture_ok {
                 "系统未能设置截图排除"
             } else if d.note.is_empty() {
@@ -384,6 +441,14 @@ pub(super) fn draw(
             187,
             13,
             400,
+        );
+        text(
+            25,
+            482,
+            concat!("PawStep  ·  ", env!("CARGO_PKG_VERSION")),
+            166,
+            13,
+            500,
         );
         text(23, 531, "恢复默认键位", 205, 14, 400);
     }
@@ -457,6 +522,7 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             return false;
         }
         match (x, y) {
+            (185..=332, 57..=97) if !a.duty.off => toggle_follow(a),
             (23..=176, 101..=146) => a.toggle_duty(),
             (183..=336, 101..=146) => a.handle_menu_command(CMD_TOGGLE_PAUSE),
             (15..=110, 512..=550) => a.handle_menu_command(CMD_QUIT),
@@ -467,6 +533,67 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
             _ => {}
         }
     } else {
+        if PAGE.get() == 4 {
+            if down {
+                KEY.set(-1);
+                a.duty.note.clear();
+            }
+            if DRAG.get() == 501 || (down && (136..=169).contains(&y)) {
+                if down {
+                    DRAG.set(501);
+                    let _ = SetCapture(h);
+                }
+                a.config.volume = ((x - 30 + 1) / 3).clamp(0, 100) as u8;
+                a.audio.set_volume(a.config.volume);
+                if m.message == WM_LBUTTONUP {
+                    DRAG.set(0);
+                    let _ = ReleaseCapture();
+                    a.config.save();
+                }
+            } else if m.message == WM_MOUSEWHEEL && (108..=169).contains(&y) {
+                let step = if m.wParam.0 & 4 != 0 { 5 } else { 1 };
+                let delta = (m.wParam.0 >> 16) as i16 as i32;
+                let (last, rem) = WHEEL.get();
+                let sum = delta + if last == 501 { rem } else { 0 };
+                WHEEL.set((501, sum % 120));
+                if sum / 120 != 0 {
+                    a.config.volume =
+                        (a.config.volume as i32 + sum / 120 * step).clamp(0, 100) as u8;
+                    a.audio.set_volume(a.config.volume);
+                    a.config.save();
+                }
+            } else if down {
+                match (x, y) {
+                    (20..=334, 59..=103) => a.handle_menu_command(CMD_TOGGLE_SOUND),
+                    (20..=140, 170..=202) if !a.duty.off && a.config.sound_enabled => {
+                        a.audio.play_meow(1., 1.)
+                    }
+                    (120..=340, 258..=429) => {
+                        let i = ((y - 256) / 44) as usize;
+                        if x <= 272 {
+                            KEY.set(i as i32);
+                        } else if x >= 284 {
+                            a.bind(i, 0);
+                            a.duty.save();
+                        }
+                    }
+                    (12..=157, 510..=551) => {
+                        for i in 0..duty::DEFAULT.len() {
+                            a.bind(i, 0);
+                        }
+                        for (i, v) in duty::DEFAULT.iter().enumerate() {
+                            a.bind(i, *v);
+                        }
+                        a.duty.save();
+                    }
+                    _ => {}
+                }
+            } else {
+                return false;
+            }
+            redraw();
+            return true;
+        }
         let dragging = DRAG.get() == 500;
         if !down && !dragging {
             return false;
@@ -512,15 +639,7 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
                     a.duty.exclude = !a.duty.exclude;
                     a.set_capture();
                 }
-                (120..=272, 372..=456) => KEY.set(if y < 415 { 0 } else { 1 }),
-                (284..=340, 372..=456) => {
-                    a.bind(if y < 415 { 0 } else { 1 }, 0);
-                }
-                (12..=153, 509..=552) => {
-                    for i in 0..2 {
-                        a.bind(i, duty::DEFAULT[i]);
-                    }
-                }
+                (12..=348, 373..=423) => a.toggle_duty(),
                 _ => {}
             }
         }
@@ -532,4 +651,14 @@ pub(super) unsafe fn input(h: HWND, m: &MSG, a: &mut WinApp, x: i32, y: i32) -> 
     }
     redraw();
     true
+}
+
+#[test]
+fn keys_match_control_actions() {
+    assert_eq!(
+        duty::DEFAULT.map(key_text),
+        ["Ctrl+Alt+P", "Ctrl+Alt+S", "Ctrl+Alt+L", "Ctrl+Alt+M"]
+    );
+    assert_eq!(key_text(0), "未设置");
+    assert_eq!(key_text(135), "F24");
 }

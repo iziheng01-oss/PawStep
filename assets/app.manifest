@@ -3,7 +3,7 @@
   <assemblyIdentity
     version="0.4.0.0"
     processorArchitecture="*"
-    name="CatCursor.DesktopApp"
+    name="PawStep.DesktopApp"
     type="win32"
   />
   <description>Lightweight desktop cat cursor companion</description>

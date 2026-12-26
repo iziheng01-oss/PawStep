@@ -614,9 +614,10 @@ impl WinApp {
             next_tray_retry: None,
         };
 
+        app.audio.set_volume(app.config.volume);
         app.ensure_tray_icon();
         app.set_capture();
-        for i in 0..2{app.bind(i,app.duty.keys[i]);}
+        for i in 0..duty::DEFAULT.len(){app.bind(i,app.duty.keys[i]);}
         if app.duty.off{app.begin_trip(true);}
         app.sync_cursor_replacement();
         Ok(app)
@@ -1341,7 +1342,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         let hwnd = CreateWindowExW(
             ex_style,
             PCWSTR(class_name.as_ptr()),
-            PCWSTR(to_wide("Cat Cursor").as_ptr()),
+            PCWSTR(to_wide("PawStep").as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -1362,7 +1363,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         let away_hwnd = CreateWindowExW(
             ex_style,
             PCWSTR(away_class_name.as_ptr()),
-            PCWSTR(to_wide("Cat Cursor Dot").as_ptr()),
+            PCWSTR(to_wide("PawStep Dot").as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -1469,7 +1470,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
         // Clean shutdown order: unhook mouse hook, unregister hotkey & remove tray icon WHILE hwnd is still valid
         drop(_mouse_hook);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_PAUSE);let _=UnregisterHotKey(hwnd,2);
+        for id in 1..=duty::DEFAULT.len() as i32 { let _ = UnregisterHotKey(hwnd, id); }
         drop(app);
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
@@ -1646,7 +1647,7 @@ fn make_tray_nid(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..unsafe { zeroed() }
     };
-    let tip = to_wide("Cat Cursor v0.4 - 左键/右键点击设置");
+    let tip = to_wide("PawStep v0.5 dev - 左键/右键点击设置");
     let copy_len = tip.len().min(nid.szTip.len());
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     nid
@@ -1878,7 +1879,7 @@ fn create_hicon_from_pixmap(
 }
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "CatCursor";
+const RUN_VALUE: &str = "PawStep";
 
 fn is_autostart_enabled() -> bool {
     unsafe {

@@ -145,6 +145,7 @@ impl Default for LoopVoice {
 }
 
 struct MixerState {
+    volume: f32,
     enabled: bool,
     voices: Vec<Voice>,
     loops: [LoopVoice; 3],
@@ -262,8 +263,7 @@ impl MixerState {
             }
 
             // Soft limiter
-            let limited = (acc * 1.15).tanh();
-            *sample_slot = (limited.clamp(-1.0, 1.0) * 32767.0) as i16;
+            *sample_slot = output_sample(acc, self.volume);
         }
     }
 }
@@ -280,6 +280,7 @@ impl AudioEngine {
     pub fn new(enabled: bool) -> Self {
         let bank = Arc::new(SoundBank::generate());
         let state = Arc::new(Mutex::new(MixerState {
+            volume: 1.0,
             enabled,
             voices: Vec::with_capacity(12),
             loops: Default::default(),
@@ -307,6 +308,10 @@ impl AudioEngine {
             #[cfg(windows)]
             _thread: thread,
         }
+    }
+
+    pub fn set_volume(&self, percent: u8) {
+        if let Ok(mut st) = self.state.lock() { st.volume = percent.min(100) as f32 / 100.0; }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -784,4 +789,20 @@ fn synth_sleep_loop() -> Vec<f32> {
     }
     fold_seamless_loop(&mut out, n);
     out
+}
+
+fn output_sample(acc: f32, volume: f32) -> i16 {
+    let limited = (acc * 1.15).tanh();
+    (limited.clamp(-1.0, 1.0) * volume * 32767.0) as i16
+}
+
+#[test]
+fn volume_is_post_limiter_and_does_not_change_unity() {
+    for i in -100..=100 {
+        let x = i as f32 / 10.;
+        let old = ((x * 1.15).tanh().clamp(-1.,1.) * 32767.0) as i16;
+        assert_eq!(output_sample(x,1.),old);
+        assert_eq!(output_sample(x,0.),0);
+        assert_eq!(output_sample(x,0.5),old/2);
+    }
 }

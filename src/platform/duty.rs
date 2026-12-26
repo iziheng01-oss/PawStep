@@ -20,7 +20,7 @@ pub(super) enum Phase {
     Back,
     Demo,
 }
-pub(super) const DEFAULT: [u32; 2] = [0x350, 0x353];
+pub(super) const DEFAULT: [u32; 4] = [0x350, 0x353, 0x34C, 0x34D];
 pub(super) struct Duty {
     pub off: bool,
     pub phase: Phase,
@@ -30,8 +30,8 @@ pub(super) struct Duty {
     pub screen: u8,
     pub slot: u8,
     pub gap: i32,
-    pub keys: [u32; 2],
-    pub bound: [bool; 2],
+    pub keys: [u32; DEFAULT.len()],
+    pub bound: [bool; DEFAULT.len()],
     pub capture_ok: bool,
     pub note: String,
     pub anchor: (f32, f32),
@@ -51,7 +51,7 @@ impl Duty {
             slot: 8,
             gap: 16,
             keys: DEFAULT,
-            bound: [false; 2],
+            bound: [false; DEFAULT.len()],
             capture_ok: true,
             note: String::new(),
             anchor: query_cursor_pos(),
@@ -76,6 +76,8 @@ impl Duty {
                         "slot" => d.slot = n.min(8) as u8,
                         "gap" => d.gap = n.min(100) as i32,
                         "hide_key" => d.keys[0] = n & 4095,
+                        "style_key" => d.keys[2] = n & 4095,
+                        "panel_key" => d.keys[3] = n & 4095,
                         "rest_key" => d.keys[1] = n & 4095,
                         _ => {}
                     }
@@ -90,7 +92,25 @@ impl Duty {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _=std::fs::write(p.with_file_name("duty.ini"),format!("remember={}\noff={}\nanimate={}\nexclude={}\nscreen={}\nslot={}\ngap={}\nhide_key={}\nrest_key={}\n",self.remember as u8,(self.off&&self.remember)as u8,self.animate as u8,self.exclude as u8,self.screen,self.slot,self.gap,self.keys[0],self.keys[1]));
+            let data = format!(
+                concat!(
+                    "remember={}\noff={}\nanimate={}\nexclude={}\n",
+                    "screen={}\nslot={}\ngap={}\n",
+                    "hide_key={}\nrest_key={}\nstyle_key={}\npanel_key={}\n"
+                ),
+                self.remember as u8,
+                (self.off && self.remember) as u8,
+                self.animate as u8,
+                self.exclude as u8,
+                self.screen,
+                self.slot,
+                self.gap,
+                self.keys[0],
+                self.keys[1],
+                self.keys[2],
+                self.keys[3]
+            );
+            let _ = std::fs::write(p.with_file_name("duty.ini"), data);
         }
     }
     pub fn label(&self) -> &'static str {
@@ -202,7 +222,15 @@ impl WinApp {
                 )
                 .is_ok()
             };
-            if v != 0 && (self.duty.keys[1 - i] == v || !register(v)) {
+            if v != 0
+                && (self
+                    .duty
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .any(|(j, &value)| j != i && value == v)
+                    || !register(v))
+            {
                 self.duty.bound[i] = was && register(old);
                 self.duty.note = "快捷键冲突，请换一个组合".into();
                 return false;
