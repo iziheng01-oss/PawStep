@@ -37,8 +37,7 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, VK_LBUTTON,
-    VK_MENU,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, VK_LBUTTON, VK_MENU,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
@@ -53,20 +52,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
      CreateWindowExW, DefWindowProcW, DestroyIcon,  DestroyWindow,
     DispatchMessageW, GetCursorInfo, GetCursorPos, GetSystemMetrics, GetWindowLongW, IsWindow,
     LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW,  SetSystemCursor, SetWindowLongW, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW,  TranslateMessage, UnhookWindowsHookEx,
+    RegisterWindowMessageW, SetCursor, SetSystemCursor, SetWindowLongW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx,
     CURSORINFO, GWL_EXSTYLE, HC_ACTION, HCURSOR, HHOOK, HICON, HWND_TOPMOST, ICONINFO,
-    IDC_APPSTARTING, IDC_WAIT, MSG, MSGFLT_ALLOW,
+    IDC_APPSTARTING, IDC_ARROW, IDC_WAIT, MSG, MSGFLT_ALLOW,
     MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, OCR_HAND, OCR_NORMAL, PM_REMOVE, QS_ALLINPUT,
     RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPI_SETCURSORS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
-      ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_CAPTURECHANGED, WM_DESTROY,
+      ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_DESTROY,
     WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::clips::ClipId;
@@ -78,13 +77,12 @@ use crate::render::{
     DrawOpts, ANCHOR_X, ANCHOR_Y, CANVAS_H, CANVAS_W,
 };
 use crate::rig::CoatKind;
-use crate::sound::{AudioEngine, LoopId, SfxId};
+use crate::sound::{AudioCategory, AudioEngine, LoopId, SfxId};
 
 /// Reference desktop scale from `cat-cursor-xi.vercel.app` (`1.16` at 100% DPI).
 const BASE_RENDER_SCALE: f32 = 1.16;
 
 const WM_TRAYICON: u32 = WM_APP + 1;
-const HOTKEY_PAUSE: i32 = 1;
 static REST_KEY:AtomicBool=AtomicBool::new(false);
 #[path="duty.rs"] mod duty;
 use duty::{Duty,Phase};
@@ -295,7 +293,6 @@ impl MouseQueueState {
 
 static MOUSE_QUEUE: Mutex<MouseQueueState> = Mutex::new(MouseQueueState::new());
 static PET_QUEUE: Mutex<Vec<pet_mode::PetInput>> = Mutex::new(Vec::new());
-static MODE_KEY: AtomicBool = AtomicBool::new(false);
 
 struct MouseHookGuard(HHOOK);
 
@@ -529,6 +526,7 @@ struct WinApp {
     chase:chase::Chase,
     pet: pet_mode::PetRuntime,
     pet_areas: Vec<crate::contracts::Area>,
+    pet_screen_anchor: (f32, f32),
     hit_active: bool,
     win_origin: (i32, i32),
     last_draw:f64,
@@ -602,6 +600,7 @@ impl WinApp {
             chase:chase::Chase::new((sx,sy)),
             pet: pet_mode::PetRuntime::new(Point { x: sx, y: sy }, pet_seed),
             pet_areas,
+            pet_screen_anchor: (sx, sy),
             hit_active: false,
             win_origin: (0, 0),
             last_draw:-1e6,render_due:0.,pointer_dpi:dpi_scale,pointer_pos:(sx,sy),last_move:0.,
@@ -638,11 +637,14 @@ impl WinApp {
         };
 
         #[cfg(test)]
-        if hwnd.is_invalid() { return Ok(app); }
-        app.audio.set_volume(app.config.volume);
+        if hwnd.is_invalid() {
+            app.sync_audio_mix();
+            return Ok(app);
+        }
+        app.sync_audio_mix();
         app.ensure_tray_icon();
         app.set_capture();
-        for i in 0..duty::DEFAULT.len(){app.bind(i,app.duty.keys[i]);}
+        app.bind_rest_hotkey(app.duty.rest_key, app.duty.rest_hotkey_on);
         if app.duty.off{app.begin_trip(true);}
         app.sync_cursor_replacement();
         Ok(app)
@@ -843,12 +845,42 @@ impl WinApp {
         }
     }
 
-    pub(super) fn cancel_pet_interaction(&mut self) {
-        if self.pet.is_capturing() {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
+    pub(super) fn sync_audio_mix(&self) {
+        self.audio.set_enabled(self.config.sound_enabled && !self.duty.off);
+        self.audio.set_volume(self.config.volume);
+        for idx in 0..4 {
+            let (vol, muted) = self.config.category_audio(idx);
+            self.audio.set_category(AudioCategory::from_index(idx), vol, muted);
         }
+    }
+
+    pub(super) fn refresh_pet_areas(&mut self) {
+        self.pet_areas = duty::work_areas(self.config.pet_screens, self.pet_screen_anchor);
+    }
+
+    pub(super) fn move_pet_to_cursor_screen(&mut self) {
+        let ptr = query_cursor_pos();
+        self.pet_screen_anchor = ptr;
+        self.refresh_pet_areas();
+        let target = if let Some(a) = self.pet_areas.first() {
+            let lo_x = a.min.x + 60.0;
+            let hi_x = (a.max.x - 60.0).max(lo_x);
+            let lo_y = a.min.y + 60.0;
+            let hi_y = (a.max.y - 60.0).max(lo_y);
+            Point {
+                x: ptr.0.clamp(lo_x, hi_x),
+                y: ptr.1.clamp(lo_y, hi_y),
+            }
+        } else {
+            Point { x: ptr.0, y: ptr.1 }
+        };
+        let now_ms = self.now_ms();
+        self.pet.sync_position(target);
+        self.controller.sync_cursor_silent(target.x, target.y, now_ms);
+        self.render_due = 0.;
+    }
+
+    pub(super) fn cancel_pet_interaction(&mut self) {
         let ptr = query_cursor_pos();
         let w = Self::pet_world_from(
             &self.pet_areas,
@@ -874,9 +906,15 @@ impl WinApp {
             WorkMode::Pet => WorkMode::Follow,
         };
         let cur = self.controller.root_screen();
+        self.pet_screen_anchor = cur;
         self.pet.sync_position(Point { x: cur.0, y: cur.1 });
-        self.pet_areas = duty::work_areas(self.config.pet_screens, cur);
+        self.refresh_pet_areas();
         self.controller.reset_gestures();
+        self.controller.rest_schedule = if self.config.work_mode == WorkMode::Pet {
+            Some([1.0e9, 1.0e9, 1.0e9])
+        } else {
+            None
+        };
         self.chase.reset(self.controller.aim());
         self.set_away_visibility(false);
         self.ensure_buffer_size();
@@ -905,7 +943,6 @@ impl WinApp {
                 return;
             }
             let now_ms = self.now_ms();
-            let dpi = self.dpi_scale;
             let scale = self.total_scale();
             let ptr = query_cursor_pos();
             self.render_due = 0.;
@@ -921,7 +958,7 @@ impl WinApp {
                     self.duty.destination,
                 );
                 self.pet
-                    .handle_input(ev, w, &self.config, &mut self.controller, dpi, now_ms);
+                    .handle_input(ev, w, &self.config, &mut self.controller, now_ms);
             }
             return;
         }
@@ -1071,8 +1108,7 @@ impl WinApp {
         if self.frame_counter % (if self.duty.off{40}else{180}) == 0 {
             self.chase.refresh();
             if self.config.work_mode == WorkMode::Pet {
-                let cur = self.controller.root_screen();
-                self.pet_areas = duty::work_areas(self.config.pet_screens, cur);
+                self.refresh_pet_areas();
             }
             if self.duty.off && self.duty.phase==Phase::Sleep {self.check_destination();}
             let (vx, vy, vw, vh) = query_virtual_desktop_bounds();
@@ -1082,9 +1118,14 @@ impl WinApp {
         let is_pet_active = self.config.work_mode == WorkMode::Pet && !self.duty.active();
         let pet_out = if is_pet_active {
             self.set_away_visibility(false);
+            if self.frame_counter % 9 == 0 && self.config.system_volume_meow {
+                if let Some(loud) = self.volume.poll_change() {
+                    self.controller.meow(loud);
+                }
+            }
             let alt_down = unsafe { (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 };
             let hit_body = pet_mode::hit_test_pixmap(&self.buffer.pixmap, self.win_origin, (cx, cy), self.total_scale());
-            let want_interactive = self.config.pet_interact == 2 && (self.pet.is_capturing() || (hit_body && !alt_down));
+            let want_interactive = !self.config.pet_click_through && hit_body && !alt_down;
             self.set_interactive_window(want_interactive);
 
             let scale = self.total_scale();
@@ -1099,12 +1140,12 @@ impl WinApp {
                 self.duty.destination,
             );
             let res = self.pet.step(w, &self.config, &mut self.controller, hit_body, dt, now_ms);
-            if res.landed_impact.is_some() {
-                self.audio.play_one_shot(SfxId::Drop, 1.0, 0.05);
-            }
             if let Some(loud) = res.meow_loud {
                 let voice_rate = self.config.coat.palette().voice_rate;
                 self.audio.play_meow(loud, voice_rate);
+            }
+            if let Some(both) = res.pat_both {
+                self.audio.play_pat(both);
             }
             Some(res)
         } else {
@@ -1121,7 +1162,7 @@ impl WinApp {
                 }
             }
 
-            if self.frame_counter % 9 == 0 {
+            if self.frame_counter % 9 == 0 && self.config.system_volume_meow {
                 if let Some(loud) = self.volume.poll_change() {
                     self.controller.meow(loud);
                 }
@@ -1239,15 +1280,11 @@ impl WinApp {
         }
         if self.duty.phase==Phase::Sleep && !self.duty.animate && self.render_due>0. {return;}
         let hz=if self.duty.phase==Phase::Sleep{10.}else if is_pet_active {
-            if pet_out.map(|p| p.capturing || p.in_flight).unwrap_or(false) {
-                0.
-            } else {
-                match draw_state {
-                    ClipId::Sleep if self.controller.sleep_settled() => 10.,
-                    ClipId::Sit | ClipId::Idle => 24.,
-                    ClipId::Walk => 60.,
-                    _ => 0.,
-                }
+            match draw_state {
+                ClipId::Sleep if self.controller.sleep_settled() => 10.,
+                ClipId::Sit | ClipId::Idle => 24.,
+                ClipId::Walk => 60.,
+                _ => 0.,
             }
         } else if !self.duty.active() && self.config.lazy && self.config.economy && self.ripples.is_empty() && self.controller.flourish==0. {
             match draw_state {ClipId::Sleep if self.controller.sleep_settled()=>12.,ClipId::Sit=>20.,ClipId::Idle=>30.,ClipId::Walk=>60.,_=>0.}
@@ -1533,6 +1570,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             ..zeroed()
         };
@@ -1637,7 +1675,6 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
             if PENDING_TOGGLE_PAUSE.swap(false,Ordering::SeqCst){app.handle_menu_command(CMD_TOGGLE_PAUSE);}
             if REST_KEY.swap(false,Ordering::SeqCst){app.toggle_duty();}
-            if MODE_KEY.swap(false,Ordering::SeqCst){app.toggle_work_mode();}
             if OPEN_SETTINGS.swap(false,Ordering::Relaxed){panel::open(&app);}
             if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst){panel::control(&app);}
 
@@ -1685,7 +1722,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
         // Clean shutdown order: unhook mouse hook, unregister hotkey & remove tray icon WHILE hwnd is still valid
         drop(_mouse_hook);
-        for id in 1..=duty::DEFAULT.len() as i32 { let _ = UnregisterHotKey(hwnd, id); }
+        let _ = UnregisterHotKey(hwnd, duty::HOTKEY_REST_ID);
         drop(app);
         if IsWindow(hwnd).as_bool() {
             let _ = DestroyWindow(hwnd);
@@ -1790,28 +1827,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+            LRESULT(1)
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let _ = SetCapture(hwnd);
             let (x, y) = query_cursor_pos();
             if let Ok(mut q) = PET_QUEUE.lock() {
-                q.push(pet_mode::PetInput::LeftDown(Point { x, y }));
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = query_cursor_pos();
-            if let Ok(mut q) = PET_QUEUE.lock() {
-                if q.len() < 64 {
-                    q.push(pet_mode::PetInput::LeftMove(Point { x, y }));
+                if q.len() < 32 {
+                    q.push(pet_mode::PetInput::Tap(Point { x, y }));
                 }
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
-            let (x, y) = query_cursor_pos();
-            if let Ok(mut q) = PET_QUEUE.lock() {
-                q.push(pet_mode::PetInput::LeftUp(Point { x, y }));
             }
             LRESULT(0)
         }
@@ -1830,19 +1855,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             LRESULT(0)
         }
-        WM_CAPTURECHANGED => {
-            if let Ok(mut q) = PET_QUEUE.lock() {
-                q.push(pet_mode::PetInput::Cancel);
-            }
-            LRESULT(0)
-        }
         WM_HOTKEY => {
-            if wparam.0 == 2 {
+            if wparam.0 == duty::HOTKEY_REST_ID as usize {
                 REST_KEY.store(true, Ordering::SeqCst);
-            } else if wparam.0 == 5 {
-                MODE_KEY.store(true, Ordering::SeqCst);
-            } else if wparam.0 as i32 == HOTKEY_PAUSE {
-                PENDING_TOGGLE_PAUSE.store(true, Ordering::SeqCst);
             }
             LRESULT(0)
         }

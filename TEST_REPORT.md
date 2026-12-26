@@ -1,15 +1,20 @@
 # 验证记录
 
-## codex/v0.5（已合入 ag/pet-lab）
+## codex/v0.5（第 2 轮桌宠体验与面板重构）
 - **环境**：Windows x64，`rustc 1.100.1` / `cargo 1.100.1`，离线锁定依赖。
-- **单元测试**：`cargo test --offline --locked --release` **56 项通过，0 失败**（0.50 s，零编译警告）：
-  - 基线与平台层（35 项）：含休眠过渡不提前降帧、五页原生面板（跟随与桌宠双模式）无钩子内存渲染、5 组全局快捷键格式化、独立配置迁移与保留、后限幅音量等。
-  - AG-01 自主行为（7 项）：固定种子复现、20 分钟活泼/慵懒长时分叉、拍爪冷却与 `social` 开关、工作区避让与 `Hover` 允许抓取、空工作区/负坐标/断屏空洞/L 形门户路由、自然睡眠/唤醒与 `Interrupted` 清空、短期亲近/警惕情绪衰减。
-  - AG-02 抛掷动力学（5 项）：30/60/120/144 Hz 轨迹一致、同时间戳与停稳松手垂直轻落、异常 `dt` 与 `Cancel` 复位、±35° 倾斜上限与剧烈甩动眩晕不脱手、负坐标断屏与 ≤2 次边界反弹上限及 `Landed` 单次事件。
-  - AG-03 姿态覆盖（6 项）：全部 14 种手势 `weight=0` 逐位一致、极值/非有限输入有限性、后颈悬挂四阶段与眩晕压耳、空中四档速度翻正与阴影淡化、落地冲击梯度、双毛色八方向起中末帧实渲染。
-  - 桌宠模式接线与配置（3 项）：跟随/桌宠独立参数往返序列化、长按 350 ms 抚摸→拖动转抓取→抛掷单次落地完整链路、渲染像素命中与透明区穿透区分。
+- **单元测试**：`cargo test --offline --locked --release` **60 项通过，0 失败**（零 Rust 编译警告）：
+  - 基线与平台层（35 项）：含休眠过渡不提前降帧、6 分类侧边栏设置面板（跟随与桌宠双模式共 12 页）无钩子内存渲染、唯一「暂停/营业」全局快捷键格式校验、独立配置迁移与保留等。
+  - AG-01 自主行为（8 项）：新增 `sleepy_zero_never_enters_natural_sleep`（30 分钟模拟验证贪睡 0% 绝不自然入睡）。
+  - AG-02 抛掷动力学（5 项）与 AG-03 姿态覆盖（6 项）：全部保持通过。
+  - 桌宠注意机制、轻拍与 4 通道音频（6 项）：
+    - `tap_plays_non_repeating_random_animations`：单击轻拍不重复随机播放动作池。
+    - `attention_mechanism_engages_nearby_cursor_and_cools_down`：260 px 附近鼠标吸引注意→凑近互动→冷却链路。
+    - `sleepy_zero_stays_awake_with_cat_controller`：贪睡 0% 与 `CatController` 联调验证不触发底层自动催眠。
+    - `hit_test_distinguishes_solid_body_from_transparent_background`：实体像素命中与透明穿透区分。
+    - `per_category_volume_and_mute_isolate_channels`：4 组独立音轨缩放与静音隔离。
+    - `pet_and_audio_channel_settings_round_trip`：默认当前屏、注意机制/点击穿透与 4 通道音频配置往返持久化。
 - **灵敏模式回放**：`scripts/replay.ps1` **240 帧与 v0.4.1 逐位一致**（`240 frames identical to v0.4.1`）。
-- **离线发布构建**：`cargo build --offline --locked --release` 生成未签名开发包供本地试测（不作为正式更新包发布）。
+- **离线发布构建**：`cargo build --offline --locked --release` 通过（零 Rust 警告），输出未签名开发包 `releases/PawStep-0.5.0-dev2.exe` 供本地试测。
 
 ## 未覆盖项（待实机桌面验证）
-- 真实桌面下的热键系统冲突、Alt 临时穿透与下方图标点击、PixPin 等第三方截图软件对照、多 DPI 动态热插拔、签名更新与回滚、60 秒性能基线对照与数小时长稳采样。
+- 真实多屏桌面下「移到当前屏幕」召回手感、光标在各类底层应用窗口上方的 `WM_SETCURSOR` 表现、PixPin 截图排除对照、签名更新回滚与长稳采样。

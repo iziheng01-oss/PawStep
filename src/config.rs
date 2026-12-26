@@ -8,7 +8,7 @@ use crate::rig::CoatKind;
 pub enum WorkMode {
     /// Original cursor-following companion (sensitive or lazy).
     Follow,
-    /// Autonomous desktop pet with direct interaction, grab/toss physics and pose overlays.
+    /// Autonomous desktop pet with attention interaction, tap animations and pose overlays.
     Pet,
 }
 
@@ -71,14 +71,11 @@ pub struct AppConfig {
     pub pet_activity: u8,
     pub pet_curiosity: u8,
     pub pet_sleepy: u8,
-    pub pet_social: bool,
-    pub pet_avoid: bool,
-    /// 0 = pass-through, 1 = light watch/approach, 2 = full direct interaction (default).
-    pub pet_interact: u8,
-    pub pet_power: u8,
-    pub pet_sway: u8,
-    pub pet_bounce: u8,
-    /// 0 = all monitors (default), 1 = primary monitor, 2 = current monitor.
+    /// Attention mechanism: nearby cursor lingering/moving attracts the cat to interact.
+    pub pet_attention: bool,
+    /// When true, cat body passes clicks through (view-only); when false, left/right/wheel work on cat.
+    pub pet_click_through: bool,
+    /// 0 = all monitors, 1 = primary monitor, 2 = current monitor (default).
     pub pet_screens: u8,
     pub dot_scale: f32,
     pub dot_style: u8,
@@ -87,6 +84,15 @@ pub struct AppConfig {
     pub click_ripple: bool,
     pub sound_enabled: bool,
     pub volume: u8,
+    pub system_volume_meow: bool,
+    pub vol_meow: u8,
+    pub mute_meow: bool,
+    pub vol_action: u8,
+    pub mute_action: bool,
+    pub vol_purr: u8,
+    pub mute_purr: bool,
+    pub vol_sleep: u8,
+    pub mute_sleep: bool,
     pub pause_in_fullscreen: bool,
 }
 
@@ -106,13 +112,9 @@ impl Default for AppConfig {
             pet_activity: 70,
             pet_curiosity: 50,
             pet_sleepy: 30,
-            pet_social: true,
-            pet_avoid: true,
-            pet_interact: 2,
-            pet_power: 100,
-            pet_sway: 100,
-            pet_bounce: 30,
-            pet_screens: 0,
+            pet_attention: true,
+            pet_click_through: false,
+            pet_screens: 2,
             dot_scale: 1.0,
             dot_style: 0,
             coat: CoatKind::Black,
@@ -120,6 +122,15 @@ impl Default for AppConfig {
             click_ripple: true,
             sound_enabled: true,
             volume: 100,
+            system_volume_meow: true,
+            vol_meow: 100,
+            mute_meow: false,
+            vol_action: 100,
+            mute_action: false,
+            vol_purr: 100,
+            mute_purr: false,
+            vol_sleep: 35,
+            mute_sleep: true,
             pause_in_fullscreen: true,
         }
     }
@@ -146,17 +157,15 @@ impl AppConfig {
             activity: self.pet_activity.min(100),
             curiosity: self.pet_curiosity.min(100),
             sleepy: self.pet_sleepy.min(100),
-            social: self.pet_social && self.pet_interact > 0,
-            avoid: self.pet_avoid,
+            social: self.pet_attention,
+            // Attention mechanism replaces old flee/avoid logic in desktop pet mode.
+            avoid: false,
         }
     }
 
+    #[allow(dead_code)]
     pub fn pet_tuning(&self) -> Tuning {
-        Tuning {
-            power: (self.pet_power as f32 / 100.0).clamp(0.0, 2.0),
-            sway: (self.pet_sway as f32 / 100.0).clamp(0.0, 2.0),
-            bounce: (self.pet_bounce as f32 / 100.0).clamp(0.0, 0.85),
-        }
+        Tuning::default()
     }
 
     pub fn reset_pet_defaults(&mut self) {
@@ -164,13 +173,60 @@ impl AppConfig {
         self.pet_activity = 70;
         self.pet_curiosity = 50;
         self.pet_sleepy = 30;
-        self.pet_social = true;
-        self.pet_avoid = true;
-        self.pet_interact = 2;
-        self.pet_power = 100;
-        self.pet_sway = 100;
-        self.pet_bounce = 30;
-        self.pet_screens = 0;
+        self.pet_attention = true;
+        self.pet_click_through = false;
+        self.pet_screens = 2;
+    }
+
+    pub fn reset_follow_defaults(&mut self) {
+        self.lazy = true;
+        self.patience = 60;
+        self.speed = 100;
+        self.radius = 100;
+        self.playful = true;
+        self.economy = true;
+    }
+
+    pub fn reset_audio_defaults(&mut self) {
+        self.sound_enabled = true;
+        self.volume = 100;
+        self.system_volume_meow = true;
+        self.vol_meow = 100;
+        self.mute_meow = false;
+        self.vol_action = 100;
+        self.mute_action = false;
+        self.vol_purr = 100;
+        self.mute_purr = false;
+        self.vol_sleep = 35;
+        self.mute_sleep = true;
+    }
+
+    pub fn category_audio(&self, idx: usize) -> (u8, bool) {
+        match idx {
+            0 => (self.vol_meow, self.mute_meow),
+            1 => (self.vol_action, self.mute_action),
+            2 => (self.vol_purr, self.mute_purr),
+            _ => (self.vol_sleep, self.mute_sleep),
+        }
+    }
+
+    pub fn set_category_volume(&mut self, idx: usize, val: u8) {
+        let v = val.min(100);
+        match idx {
+            0 => self.vol_meow = v,
+            1 => self.vol_action = v,
+            2 => self.vol_purr = v,
+            _ => self.vol_sleep = v,
+        }
+    }
+
+    pub fn toggle_category_mute(&mut self, idx: usize) {
+        match idx {
+            0 => self.mute_meow = !self.mute_meow,
+            1 => self.mute_action = !self.mute_action,
+            2 => self.mute_purr = !self.mute_purr,
+            _ => self.mute_sleep = !self.mute_sleep,
+        }
     }
 
     pub fn config_path() -> Option<PathBuf> {
@@ -210,13 +266,14 @@ impl AppConfig {
                     "pet_activity" => cfg.pet_activity = v.parse::<u32>().unwrap_or(70).min(100) as u8,
                     "pet_curiosity" => cfg.pet_curiosity = v.parse::<u32>().unwrap_or(50).min(100) as u8,
                     "pet_sleepy" => cfg.pet_sleepy = v.parse::<u32>().unwrap_or(30).min(100) as u8,
-                    "pet_social" => cfg.pet_social = parse_bool(v, true),
-                    "pet_avoid" => cfg.pet_avoid = parse_bool(v, true),
-                    "pet_interact" => cfg.pet_interact = v.parse::<u8>().unwrap_or(2).min(2),
-                    "pet_power" => cfg.pet_power = v.parse::<u32>().unwrap_or(100).min(200) as u8,
-                    "pet_sway" => cfg.pet_sway = v.parse::<u32>().unwrap_or(100).min(200) as u8,
-                    "pet_bounce" => cfg.pet_bounce = v.parse::<u32>().unwrap_or(30).min(85) as u8,
-                    "pet_screens" => cfg.pet_screens = v.parse::<u8>().unwrap_or(0).min(2),
+                    "pet_attention" | "pet_social" => cfg.pet_attention = parse_bool(v, true),
+                    "pet_click_through" => cfg.pet_click_through = parse_bool(v, false),
+                    "pet_interact" => {
+                        if let Ok(n) = v.parse::<u8>() {
+                            cfg.pet_click_through = n == 0;
+                        }
+                    }
+                    "pet_screens" => cfg.pet_screens = v.parse::<u8>().unwrap_or(2).min(2),
                     "scale" => {
                         if let Ok(s) = v.parse::<f32>() {
                             if s.is_finite() {
@@ -245,6 +302,15 @@ impl AppConfig {
                     "click_ripple" => cfg.click_ripple = parse_bool(v, true),
                     "volume" => cfg.volume = v.parse::<u32>().unwrap_or(100).min(100) as u8,
                     "sound_enabled" => cfg.sound_enabled = parse_bool(v, true),
+                    "system_volume_meow" => cfg.system_volume_meow = parse_bool(v, true),
+                    "vol_meow" => cfg.vol_meow = v.parse::<u32>().unwrap_or(100).min(100) as u8,
+                    "mute_meow" => cfg.mute_meow = parse_bool(v, false),
+                    "vol_action" => cfg.vol_action = v.parse::<u32>().unwrap_or(100).min(100) as u8,
+                    "mute_action" => cfg.mute_action = parse_bool(v, false),
+                    "vol_purr" => cfg.vol_purr = v.parse::<u32>().unwrap_or(100).min(100) as u8,
+                    "mute_purr" => cfg.mute_purr = parse_bool(v, false),
+                    "vol_sleep" => cfg.vol_sleep = v.parse::<u32>().unwrap_or(35).min(100) as u8,
+                    "mute_sleep" => cfg.mute_sleep = parse_bool(v, true),
                     "pause_in_fullscreen" => cfg.pause_in_fullscreen = parse_bool(v, true),
                     _ => {}
                 }
@@ -258,7 +324,7 @@ impl AppConfig {
             concat!(
                 "# PawStep v0.5 configuration\n",
                 "work_mode={}\nscale={:.2}\npet_scale={:.2}\ndot_scale={:.5}\ndot_style={}\n",
-                "coat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\nvolume={}\npause_in_fullscreen={}\n"
+                "coat={}\ncursor_mode={}\nclick_ripple={}\npause_in_fullscreen={}\n"
             ),
             self.work_mode.id(),
             self.scale,
@@ -268,9 +334,25 @@ impl AppConfig {
             self.coat.id(),
             self.cursor_mode.id(),
             self.click_ripple,
+            self.pause_in_fullscreen,
+        );
+        let audio = format!(
+            concat!(
+                "sound_enabled={}\nvolume={}\nsystem_volume_meow={}\n",
+                "vol_meow={}\nmute_meow={}\nvol_action={}\nmute_action={}\n",
+                "vol_purr={}\nmute_purr={}\nvol_sleep={}\nmute_sleep={}\n"
+            ),
             self.sound_enabled,
             self.volume,
-            self.pause_in_fullscreen,
+            self.system_volume_meow,
+            self.vol_meow,
+            self.mute_meow,
+            self.vol_action,
+            self.mute_action,
+            self.vol_purr,
+            self.mute_purr,
+            self.vol_sleep,
+            self.mute_sleep,
         );
         let behavior = format!(
             "lazy={}\npatience={}\nspeed={}\nradius={}\nplayful={}\neconomy={}\n",
@@ -279,22 +361,17 @@ impl AppConfig {
         let pet = format!(
             concat!(
                 "pet_lively={}\npet_activity={}\npet_curiosity={}\npet_sleepy={}\n",
-                "pet_social={}\npet_avoid={}\npet_interact={}\n",
-                "pet_power={}\npet_sway={}\npet_bounce={}\npet_screens={}\n"
+                "pet_attention={}\npet_click_through={}\npet_screens={}\n"
             ),
             self.pet_lively,
             self.pet_activity,
             self.pet_curiosity,
             self.pet_sleepy,
-            self.pet_social,
-            self.pet_avoid,
-            self.pet_interact,
-            self.pet_power,
-            self.pet_sway,
-            self.pet_bounce,
+            self.pet_attention,
+            self.pet_click_through,
             self.pet_screens,
         );
-        body + &behavior + &pet
+        body + &audio + &behavior + &pet
     }
 
     pub fn load() -> Self {
@@ -376,29 +453,41 @@ fn migration_preserves_original_and_existing_profiles() {
 }
 
 #[test]
-fn pet_and_follow_settings_round_trip_independently() {
+fn pet_and_audio_channel_settings_round_trip() {
     let mut cfg = AppConfig::default();
+    assert_eq!(cfg.pet_screens, 2, "pet mode must default to current screen");
+    assert!(cfg.mute_sleep, "sleep breathing channel defaults to muted");
     cfg.work_mode = WorkMode::Pet;
     cfg.scale = 1.25;
     cfg.pet_scale = 0.85;
     cfg.pet_lively = false;
     cfg.pet_activity = 35;
     cfg.pet_curiosity = 60;
-    cfg.pet_sleepy = 80;
-    cfg.pet_social = false;
-    cfg.pet_avoid = true;
-    cfg.pet_interact = 1;
-    cfg.pet_bounce = 45;
+    cfg.pet_sleepy = 0;
+    cfg.pet_attention = false;
+    cfg.pet_click_through = true;
+    cfg.pet_screens = 1;
+    cfg.system_volume_meow = false;
+    cfg.vol_meow = 80;
+    cfg.mute_meow = true;
+    cfg.vol_action = 65;
+    cfg.vol_purr = 40;
+    cfg.vol_sleep = 20;
+    cfg.mute_sleep = false;
+
     let parsed = AppConfig::parse_str(&cfg.serialize());
     assert_eq!(parsed.work_mode, WorkMode::Pet);
     assert!((parsed.scale - 1.25).abs() < 0.01);
     assert!((parsed.pet_scale - 0.85).abs() < 0.01);
-    assert!((parsed.active_scale() - 0.85).abs() < 0.01);
-    assert!(!parsed.pet_lively);
-    assert_eq!(parsed.pet_activity, 35);
-    assert_eq!(parsed.pet_curiosity, 60);
-    assert_eq!(parsed.pet_sleepy, 80);
-    assert!(!parsed.pet_social);
-    assert_eq!(parsed.pet_interact, 1);
-    assert_eq!(parsed.pet_bounce, 45);
+    assert_eq!(parsed.pet_sleepy, 0);
+    assert!(!parsed.pet_attention);
+    assert!(parsed.pet_click_through);
+    assert_eq!(parsed.pet_screens, 1);
+    assert!(!parsed.system_volume_meow);
+    assert_eq!(parsed.vol_meow, 80);
+    assert!(parsed.mute_meow);
+    assert_eq!(parsed.vol_action, 65);
+    assert_eq!(parsed.vol_purr, 40);
+    assert_eq!(parsed.vol_sleep, 20);
+    assert!(!parsed.mute_sleep);
 }

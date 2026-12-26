@@ -27,6 +27,25 @@ pub enum LoopId {
     Sleep = 2,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCategory {
+    Meow = 0,
+    Action = 1,
+    PurrRoll = 2,
+    Sleep = 3,
+}
+
+impl AudioCategory {
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => AudioCategory::Meow,
+            1 => AudioCategory::Action,
+            2 => AudioCategory::PurrRoll,
+            _ => AudioCategory::Sleep,
+        }
+    }
+}
+
 /// Complete procedural sound bank matching all interactive events of `cat-cursor-xi.vercel.app`.
 pub struct SoundBank {
     pub meow1: Vec<f32>,
@@ -147,6 +166,9 @@ impl Default for LoopVoice {
 struct MixerState {
     volume: f32,
     enabled: bool,
+    cat_vol: [f32; 4],
+    cat_muted: [bool; 4],
+    preview_loop: Option<(LoopId, f32, f32, f32)>,
     voices: Vec<Voice>,
     loops: [LoopVoice; 3],
     meow_idx: usize,
@@ -178,6 +200,26 @@ impl SfxId {
             SfxId::Fall => SfxGroup::Fall,
         }
     }
+
+    fn category(self) -> AudioCategory {
+        match self {
+            SfxId::Meow1 | SfxId::Meow2 | SfxId::Meow3 | SfxId::Meow4 | SfxId::Mew1 | SfxId::Mew2 => {
+                AudioCategory::Meow
+            }
+            SfxId::Pat | SfxId::Pats | SfxId::Rub | SfxId::Drop | SfxId::Fall => {
+                AudioCategory::Action
+            }
+        }
+    }
+}
+
+impl LoopId {
+    fn category(self) -> AudioCategory {
+        match self {
+            LoopId::Purr | LoopId::Roll => AudioCategory::PurrRoll,
+            LoopId::Sleep => AudioCategory::Sleep,
+        }
+    }
 }
 
 impl MixerState {
@@ -200,10 +242,20 @@ impl MixerState {
         ((self.rng >> 8) as f32) / ((1u32 << 24) as f32)
     }
 
+    fn cat_gain(&self, cat: AudioCategory) -> f32 {
+        let i = cat as usize;
+        if self.cat_muted[i] {
+            0.0
+        } else {
+            self.cat_vol[i]
+        }
+    }
+
     fn mix_into(&mut self, bank: &SoundBank, out: &mut [i16]) {
         if !self.enabled {
             out.fill(0);
             self.voices.clear();
+            self.preview_loop = None;
             for lp in &mut self.loops {
                 lp.gain = 0.0;
                 lp.target_gain = 0.0;
@@ -219,6 +271,8 @@ impl MixerState {
             // One-shot voices
             let mut i = 0;
             while i < self.voices.len() {
+                let id = self.voices[i].id;
+                let cg = self.cat_gain(id.category());
                 let v = &mut self.voices[i];
                 let buf = bank.sfx(v.id);
                 let idx = v.pos as usize;
@@ -227,13 +281,39 @@ impl MixerState {
                     continue;
                 }
                 let f = v.pos - idx as f32;
-                acc += (buf[idx] + (buf[idx + 1] - buf[idx]) * f) * v.gain;
+                acc += (buf[idx] + (buf[idx + 1] - buf[idx]) * f) * v.gain * cg;
                 v.pos += v.rate;
                 i += 1;
             }
 
+            // Short preview burst for looping categories (PurrRoll / Sleep)
+            if let Some((lid, mut pos, rate, mut rem)) = self.preview_loop {
+                let cg = self.cat_gain(lid.category());
+                let buf = bank.loop_buf(lid);
+                let len = buf.len() as f32;
+                let idx = (pos as usize) % buf.len();
+                let nxt = (idx + 1) % buf.len();
+                let f = pos - pos.floor();
+                let env = (rem / 0.12).min(1.0);
+                acc += (buf[idx] + (buf[nxt] - buf[idx]) * f) * env * cg;
+                pos = (pos + rate) % len;
+                rem -= dt;
+                self.preview_loop = if rem > 0.0 {
+                    Some((lid, pos, rate, rem))
+                } else {
+                    None
+                };
+            }
+
             // Looping ambient voices (purr, roll, sleep)
-            for (li, lp) in self.loops.iter_mut().enumerate() {
+            for li in 0..self.loops.len() {
+                let lid = match li {
+                    0 => LoopId::Purr,
+                    1 => LoopId::Roll,
+                    _ => LoopId::Sleep,
+                };
+                let cg = self.cat_gain(lid.category());
+                let lp = &mut self.loops[li];
                 if !lp.active && lp.gain < 1e-4 {
                     continue;
                 }
@@ -248,17 +328,12 @@ impl MixerState {
                     lp.gain = 0.0;
                     continue;
                 }
-                let lid = match li {
-                    0 => LoopId::Purr,
-                    1 => LoopId::Roll,
-                    _ => LoopId::Sleep,
-                };
                 let buf = bank.loop_buf(lid);
                 let len = buf.len() as f32;
                 let idx = (lp.pos as usize) % buf.len();
                 let nxt = (idx + 1) % buf.len();
                 let f = lp.pos - lp.pos.floor();
-                acc += (buf[idx] + (buf[nxt] - buf[idx]) * f) * lp.gain;
+                acc += (buf[idx] + (buf[nxt] - buf[idx]) * f) * lp.gain * cg;
                 lp.pos = (lp.pos + lp.rate) % len;
             }
 
@@ -282,6 +357,9 @@ impl AudioEngine {
         let state = Arc::new(Mutex::new(MixerState {
             volume: 1.0,
             enabled,
+            cat_vol: [1.0; 4],
+            cat_muted: [false; 4],
+            preview_loop: None,
             voices: Vec::with_capacity(12),
             loops: Default::default(),
             meow_idx: 0,
@@ -311,7 +389,38 @@ impl AudioEngine {
     }
 
     pub fn set_volume(&self, percent: u8) {
-        if let Ok(mut st) = self.state.lock() { st.volume = percent.min(100) as f32 / 100.0; }
+        if let Ok(mut st) = self.state.lock() {
+            st.volume = percent.min(100) as f32 / 100.0;
+        }
+    }
+
+    pub fn set_category(&self, cat: AudioCategory, percent: u8, muted: bool) {
+        if let Ok(mut st) = self.state.lock() {
+            let i = cat as usize;
+            st.cat_vol[i] = percent.min(100) as f32 / 100.0;
+            st.cat_muted[i] = muted;
+        }
+    }
+
+    pub fn preview_category(&self, cat: AudioCategory, coat_rate: f32) {
+        match cat {
+            AudioCategory::Meow => self.play_meow(1.0, coat_rate),
+            AudioCategory::Action => self.play_pat(true),
+            AudioCategory::PurrRoll => {
+                if let Ok(mut st) = self.state.lock() {
+                    if st.enabled {
+                        st.preview_loop = Some((LoopId::Purr, 0.0, coat_rate.clamp(0.6, 1.5), 0.85));
+                    }
+                }
+            }
+            AudioCategory::Sleep => {
+                if let Ok(mut st) = self.state.lock() {
+                    if st.enabled {
+                        st.preview_loop = Some((LoopId::Sleep, 0.0, coat_rate.clamp(0.6, 1.5), 1.0));
+                    }
+                }
+            }
+        }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
@@ -805,4 +914,40 @@ fn volume_is_post_limiter_and_does_not_change_unity() {
         assert_eq!(output_sample(x,0.),0);
         assert_eq!(output_sample(x,0.5),old/2);
     }
+}
+
+#[test]
+fn per_category_volume_and_mute_isolate_channels() {
+    let bank = SoundBank::generate();
+    let mut mixer = MixerState {
+        volume: 1.0,
+        enabled: true,
+        cat_vol: [1.0, 0.5, 1.0, 0.35],
+        cat_muted: [true, false, false, true],
+        preview_loop: None,
+        voices: vec![Voice {
+            id: SfxId::Meow1,
+            pos: 0.0,
+            rate: 1.0,
+            gain: 0.95,
+        }],
+        loops: Default::default(),
+        meow_idx: 0,
+        rng: 1,
+        start_instant: Instant::now(),
+        last_group_play: [-9.0; 6],
+    };
+    let mut buf = vec![0i16; 512];
+    mixer.mix_into(&bank, &mut buf);
+    assert!(buf.iter().all(|&s| s == 0), "muted Meow channel must produce silence");
+
+    // Unmuted Action channel still produces non-zero audio.
+    mixer.voices.push(Voice {
+        id: SfxId::Pat,
+        pos: 0.0,
+        rate: 1.0,
+        gain: 0.9,
+    });
+    mixer.mix_into(&bank, &mut buf);
+    assert!(buf.iter().any(|&s| s != 0), "active Action channel must render audio");
 }

@@ -1067,12 +1067,25 @@ impl Brain {
         prefs: Character,
         profile: Profile,
     ) {
-        // 1. Check natural sleep transition when energy is low or awake long enough.
-        let sleep_threshold = if prefs.lively { 0.24 } else { 0.44 };
-        let awake_ready = if prefs.lively { 90.0 } else { 45.0 };
-        let should_sleep = !matches!(self.last_activity, Activity::Sleep | Activity::Wake | Activity::Stretch)
-            && (self.energy <= sleep_threshold || self.awake_s >= awake_ready)
-            && self.rng.chance(profile.sleep_urge * (1.3 - self.energy).clamp(0.4, 1.4));
+        // 1. Check natural sleep transition.
+        // Strictly forbidden when sleepy == 0 (only manual off-duty can sleep).
+        let should_sleep = if prefs.sleepy == 0 {
+            false
+        } else {
+            let slp = (prefs.sleepy.min(100) as f32) / 100.0;
+            // Scale minimum awake duration from ~15 min (low sleepy) down to ~2 min (100% sleepy).
+            let awake_ready = if prefs.lively {
+                (960.0 - 800.0 * slp).clamp(120.0, 960.0)
+            } else {
+                (660.0 - 540.0 * slp).clamp(120.0, 660.0)
+            };
+            let chance = (profile.sleep_urge * slp * (1.2 - 0.5 * self.energy)).clamp(0.01, 0.35);
+            !matches!(
+                self.last_activity,
+                Activity::Sleep | Activity::Wake | Activity::Stretch
+            ) && self.awake_s >= awake_ready
+                && self.rng.chance(chance)
+        };
 
         if should_sleep {
             if let Some(rest_spot) = nav.pick_rest_target(&mut self.rng, rest_pref) {
@@ -1665,5 +1678,37 @@ mod tests {
         }
         assert!(brain.affection() < peak_aff * 0.25);
         assert!(brain.wariness() < peak_wary * 0.15);
+    }
+
+    #[test]
+    fn sleepy_zero_never_enters_natural_sleep() {
+        let areas = single_screen();
+        let mut brain = Brain::new(1234);
+        let prefs = Character {
+            sleepy: 0,
+            ..lazy_prefs()
+        };
+        let mut pos = Point { x: 800.0, y: 500.0 };
+        for i in 0..3600 {
+            // 30 minutes at 0.5s ticks
+            let w = World {
+                now: i as f64 * 0.5,
+                dt: 0.5,
+                scale: 1.0,
+                center: pos,
+                pointer: Point { x: 100.0, y: 100.0 },
+                areas: &areas,
+                footprint: Point { x: 40.0, y: 40.0 },
+                rest: Point { x: 1840.0, y: 960.0 },
+            };
+            let intent = brain.decide(w, prefs, Stimulus::None);
+            assert!(
+                !matches!(intent.clip, ClipId::LieDown | ClipId::Sleep),
+                "sleepy=0 must never naturally sleep, got {:?} at t={}s",
+                intent.clip,
+                w.now
+            );
+            pos = step_pos(pos, intent.target, intent.clip, 0.5);
+        }
     }
 }
