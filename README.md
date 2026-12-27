@@ -1,20 +1,38 @@
 # PawStep · 爪迹
 
-Windows 原生桌面猫。当前基础版支持灵敏与慵懒跟随、原生设置面板、动作演示、暂停营业和截图排除。自由桌宠和抛掷功能正在开发，进度见 [交接记录](HANDOFF.md)。
+Windows 原生 Rust 桌面猫伴侣，支持**自由桌宠模式**与**鼠标跟随模式（灵敏 / 慵懒）**，单文件免安装、零外部运行库依赖。
 
-Native Rust companion for Windows x64. The baseline supports pointer following, rest mode and a native control panel. Autonomous play and throwing are planned. This private development tree does not include a signed release. See [roadmap](ROADMAP.md) and [testing](TEST_REPORT.md).
+Native Rust desktop cat companion for Windows x64 featuring an autonomous **Desktop Pet mode**, **Sensitive / Lazy pointer following**, a 6-tab native settings panel, and 4-channel synthesized audio.
 
-## 开发 / Build
+## 下载使用 / Download
 
-使用稳定版 Rust、MSVC x64 和 Windows SDK。将 rc.exe 加入 PATH 后运行以下命令。独立测试时避免与已安装版本争用系统鼠标或全局快捷键。
+前往右侧 **[Releases](https://github.com/iziheng01-oss/PawStep/releases/latest)** 下载最新版本的 `PawStep.exe`，双击即可运行（首次运行常驻系统托盘）：
+
+- **左键托盘黑猫图标**：打开 / 隐藏原生设置面板
+- **右键托盘黑猫图标**：弹出「退出程序」小窗
+- **默认全局快捷键**（均可在设置面板独立开关或改键）：
+  - `Ctrl+Alt+S`：暂停 / 恢复营业
+  - `Ctrl+Alt+D`：切换鼠标跟随 / 自由桌宠模式
+  - `Ctrl+Alt+L`：切换慵懒 / 灵敏跟随策略
+
+## 核心功能 / Features
+
+- **自由桌宠模式**：默认在当前屏自主散步、小跑与随机动作演示，可开关自然打盹与点击穿透；左键点击猫身随机播放喵叫 / 加载 / 转圈，左键按住可直接拖放到任意位置。
+- **鼠标跟随模式**：支持「灵敏」与「慵懒」两套策略，支持点击挥爪、拖拽伸懒腰、滚轮翻滚与休息区停留。
+- **6 分类原生设置面板**：总览与跟随、自由桌宠、外观与调试（支持黑白猫毛色、体型、休息边距、点击波纹、3D 骨架调试线）、13 种动作演示、4 通道独立音量与试听、系统与快捷键（开机自启、全屏隐藏、截图排除）。
+
+## 从源码构建 / Build from Source
+
+需要稳定版 Rust（MSVC x64）与 Windows SDK（`build.rs` 会自动查找 `rc.exe` 嵌入黑猫图标与 DPI Manifest）：
 
 ```powershell
 cargo test --locked --release
+./scripts/replay.ps1
 cargo build --locked --release
 ```
 
-[产品规范](docs/PRODUCT_SPEC.md) · [架构](docs/ARCHITECTURE.md) · [接口](docs/API_CONTRACTS.md) · [Antigravity 任务](docs/ANTIGRAVITY_TASKS.md) · [验收](docs/ACCEPTANCE.md)
+更多说明见 [变更记录](CHANGELOG.md) 与 [测试报告](TEST_REPORT.md)。
 
 ## 来源 / Provenance
 
-Based on [misakayyds/cat-cursor](https://github.com/misakayyds/cat-cursor) at 13b5f20. Original history and [upstream notes](docs/UPSTREAM.md) retained. Independent project, unaffiliated with Bitan Paul. 上游 Cargo.toml 声明 MIT，图标、网页衍生测试数据与动画的授权范围仍待核查。保持私有，公开发布前核对许可证、归属和素材来源。
+Based on [misakayyds/cat-cursor](https://github.com/misakayyds/cat-cursor) at `13b5f20` (MIT). Original history and [upstream notes](docs/UPSTREAM.md) are retained. Independent project, unaffiliated with Bitan Paul.
